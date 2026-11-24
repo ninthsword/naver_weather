@@ -30,6 +30,7 @@ from .const import (
     LOCATION,
     NOW_HUMI,
     NOW_TEMP,
+    PUBLIC_TIME_H,
     WIND_DIR,
     WIND_SPEED,
 )
@@ -117,7 +118,7 @@ def build_daily_forecast(api, twice_daily: bool) -> list[Forecast]:
     return forecast
 
 
-def build_hourly_forecast(api) -> list[Forecast]:
+def build_hourly_forecast(api, saved_at: float | None = None) -> list[Forecast]:
     forecast = []
 
     for data in api.forecast_hour:
@@ -141,6 +142,17 @@ def build_hourly_forecast(api) -> list[Forecast]:
         }
 
         forecast.append(next_day)
+
+    if forecast:
+        naver_updated_at = api.result.get(PUBLIC_TIME_H[0])
+        if saved_at is not None or isinstance(naver_updated_at, str):
+            forecast[0]["naver_hourly_times"] = {
+                "ha_updated_at": (
+                    datetime.fromtimestamp(saved_at, timezone.utc).isoformat()
+                    if saved_at is not None else None
+                ),
+                "naver_updated_at": naver_updated_at if isinstance(naver_updated_at, str) else None,
+            }
 
     return forecast
 
@@ -301,7 +313,7 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
         return build_daily_forecast(self.api, feature == WeatherEntityFeature.FORECAST_TWICE_DAILY)
 
     def _forecast_hour(self, feature) -> list[Forecast] | None:
-        return build_hourly_forecast(self.api)
+        return build_hourly_forecast(self.api, getattr(self.coordinator, "last_good_at", None))
 
     def _condition_daily(self, am, pm):
         return condition_daily(am, pm)

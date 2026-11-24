@@ -13,6 +13,11 @@ const CONDITIONS = {
 const GRADES = { 좋음: "blue", 보통: "green", 나쁨: "orange", 매우나쁨: "red" };
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 const DAY_MS = 86_400_000;
+const OFFSET_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const KST_UPDATE_FORMAT = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
 const MODES = { hourly: "시간별", daily: "일별", both: "시간별+일별" };
 const SWITCHERS = { swipe: "슬라이드", buttons: "버튼" };
 const DEFAULTS = {
@@ -54,6 +59,15 @@ function asDate(value) {
   if (value == null || value === "") return null;
   const date = new Date(value);
   return Number.isFinite(date.getTime()) ? date : null;
+}
+
+export function formatHourlyUpdate(iso) {
+  if (typeof iso !== "string" || !OFFSET_TIMESTAMP.test(iso)) return null;
+  const date = asDate(iso);
+  if (!date || new Date(iso.slice(0, 10)).getUTCDate() !== Number(iso.slice(8, 10))) return null;
+  const parts = KST_UPDATE_FORMAT.formatToParts(date);
+  const { year, month, day, hour, minute } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${year}.${month}.${day}. ${hour}:${minute}`;
 }
 
 function clockText(value, timeZone, options) {

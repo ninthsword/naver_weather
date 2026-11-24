@@ -96,7 +96,8 @@ class NWeatherForecastSensor(NWeatherSensor):
         if weather_entity is None:
             return {"forecast": []}
         forecast = (
-            build_hourly_forecast(self.api) if self.device[0] == "ForecastHourly"
+            build_hourly_forecast(self.api, getattr(self.coordinator, "last_good_at", None))
+            if self.device[0] == "ForecastHourly"
             else build_daily_forecast(self.api, False)
         )
         return {"forecast": weather_entity._convert_forecast(forecast)}

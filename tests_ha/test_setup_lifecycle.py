@@ -34,10 +34,17 @@ from custom_components.naver_weather_custom.const import (
     LOCATION,
     NDUST,
     NOW_TEMP,
+    PUBLIC_TIME_H,
     WEATHER_INFO,
 )
 from custom_components.naver_weather_custom.sensor import NWeatherForecastSensor
 from custom_components.naver_weather_custom.weather import NWeatherMain
+
+HOURLY_SOURCE_TIME = "2030-01-01T08:50:00+09:00"
+STORED_HOURLY = {
+    "datetime": {"__datetime__": "2030-01-01T00:00:00+09:00"},
+    "condition": "sunny", "native_temperature": 12, "native_wind_speed": 1, "native_precipitation": 0,
+}
 
 
 @pytest.mark.asyncio
@@ -164,6 +171,8 @@ async def test_restart_during_refusal_starts_from_recent_stored_values(hass, has
     entry.add_to_hass(hass)
     key = f"{DOMAIN}.{entry.entry_id}"
     fail = True
+    saved_at = datetime(2030, 1, 1, tzinfo=UTC)
+    wall_clock = saved_at.timestamp() + 600
 
     async def update(api):
         if fail:
@@ -171,15 +180,13 @@ async def test_restart_during_refusal_starts_from_recent_stored_values(hass, has
         api.result = {NOW_TEMP[0]: 9.0}
 
     hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": {
-        "saved_at": 1000.0, "result": {NOW_TEMP[0]: 13.8}, "forecast": [],
-        "forecast_hour": [{"datetime": {"__datetime__": "2030-01-01T00:00:00+09:00"},
-                           "condition": "sunny", "native_temperature": 12,
-                           "native_wind_speed": 1, "native_precipitation": 0}],
+        "saved_at": saved_at.timestamp(), "result": {NOW_TEMP[0]: 13.8, PUBLIC_TIME_H[0]: HOURLY_SOURCE_TIME},
+        "forecast": [], "forecast_hour": [STORED_HOURLY],
         "weathertype": "맑음",
         **stored_method,
     }}
     with patch.object(NWeatherAPI, "update", update), patch.object(
-        coordinator_module, "time", lambda: 1000.0 + 600
+        coordinator_module, "time", lambda: wall_clock
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
@@ -191,7 +198,7 @@ async def test_restart_during_refusal_starts_from_recent_stored_values(hass, has
         assert entity_id is not None
         state = hass.states.get(entity_id)
         assert state is not None and state.attributes["temperature"] == 13.8
-        assert state.attributes[ATTR_RETAINED_WEATHER_UPDATED_AT] == "1970-01-01T00:16:40+00:00"
+        assert state.attributes[ATTR_RETAINED_WEATHER_UPDATED_AT] == saved_at.isoformat()
         platform = await (await async_get_integration(hass, DOMAIN)).async_get_platform("diagnostics")
         assert await platform.async_get_config_entry_diagnostics(hass, entry) == {"location_method": expected}
         forecasts = await hass.services.async_call(
@@ -199,7 +206,21 @@ async def test_restart_during_refusal_starts_from_recent_stored_values(hass, has
             blocking=True, return_response=True,
         )
         assert forecasts is not None
-        assert forecasts[entity_id]["forecast"][0]["temperature"] == 12
+        first = forecasts[entity_id]["forecast"][0]
+        assert first["temperature"] == 12
+        assert first["naver_hourly_times"] == {
+            "ha_updated_at": saved_at.isoformat(), "naver_updated_at": HOURLY_SOURCE_TIME,
+        }
+
+        wall_clock += 60
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert not coordinator.last_update_success
+        retained = await hass.services.async_call(
+            "weather", "get_forecasts", {"entity_id": entity_id, "type": "hourly"},
+            blocking=True, return_response=True,
+        )
+        assert retained == forecasts
 
         fail = False
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=11))
@@ -256,7 +277,7 @@ async def test_successful_refresh_is_saved_for_the_next_start(hass, hass_storage
 
 def _set_forecast_payload(api):
     """Populate both forecast periods with synthetic data in native units."""
-    api.result = {NOW_TEMP[0]: 21, "Condition": "rainy", "Humidity": "61"}
+    api.result = {NOW_TEMP[0]: 21, "Condition": "rainy", "Humidity": "61", PUBLIC_TIME_H[0]: HOURLY_SOURCE_TIME}
     api.forecast_hour = [{
         "datetime": datetime(2030, 1, 1, hour, tzinfo=UTC),
         "condition": "rainy", "native_temperature": 23 + hour,
@@ -311,7 +332,9 @@ async def test_forecast_sensors_match_services_on_setup_and_clear_on_weather_rem
 
     with patch.object(NWeatherAPI, "update", update), patch.object(
         NWeatherMain, "async_added_to_hass", weather_added
-    ), patch.object(NWeatherForecastSensor, "async_added_to_hass", sensor_added):
+    ), patch.object(NWeatherForecastSensor, "async_added_to_hass", sensor_added), patch.object(
+        coordinator_module, "time", lambda: datetime(2030, 1, 1, tzinfo=UTC).timestamp()
+    ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         api = hass.data[DOMAIN]["api"][entry.entry_id]
@@ -334,7 +357,11 @@ async def test_forecast_sensors_match_services_on_setup_and_clear_on_weather_rem
             assert state.attributes["forecast"] == forecast and len(forecast) == 2
             first = forecast[0]
             assert "temperature" in first and "native_temperature" not in first
+            assert "naver_hourly_times" not in forecast[1]
             if period == "hourly":
+                assert first["naver_hourly_times"] == {
+                    "ha_updated_at": "2030-01-01T00:00:00+00:00", "naver_updated_at": HOURLY_SOURCE_TIME,
+                }
                 assert {"precipitation", "wind_speed", "weathertype_hour", "humidity"} <= first.keys()
                 assert "native_precipitation" not in first and "native_wind_speed" not in first
                 if imperial:
@@ -343,6 +370,7 @@ async def test_forecast_sensors_match_services_on_setup_and_clear_on_weather_rem
                     assert first["temperature"] == 23 and first["wind_speed"] == 7.2
                     assert first["precipitation"] == 1.5
             else:
+                assert "naver_hourly_times" not in first
                 assert {"templow", "weathertype_am", "weathertype_pm", "rain_rate_am", "rain_rate_pm"} <= first.keys()
                 assert "native_templow" not in first
         assert calls == 1
@@ -542,11 +570,13 @@ async def test_fresh_coordinate_weather_gets_retained_timestamp_during_no_fetch_
     session = Mock(get=AsyncMock(side_effect=lambda url, **_: replies[url]))
     monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
     monkeypatch.setattr(coordinator_module, "time", lambda: 1000.0)
+    monkeypatch.setattr(coordinator_module, "monotonic", lambda: 1000.0)
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
     assert coordinator.last_update_success and session.get.await_count == 2
+    assert coordinator.update_interval == coordinator_module.UPDATE_INTERVAL + timedelta(seconds=1)
     weather_id = er.async_get(hass).async_get_entity_id(
         "weather", DOMAIN, f"location_{entry.entry_id}:Naver Weather Custom"
     )
@@ -558,6 +588,7 @@ async def test_fresh_coordinate_weather_gets_retained_timestamp_during_no_fetch_
     await coordinator.async_refresh()
     await hass.async_block_till_done()
     assert coordinator.last_update_success and session.get.await_count == 2
+    assert coordinator.update_interval == coordinator_module.UPDATE_INTERVAL
     retained = hass.states.get(weather_id)
     assert retained is not None and retained.state == fresh.state == "sunny"
     assert retained.attributes["temperature"] == fresh.attributes["temperature"] == 21
@@ -618,8 +649,11 @@ async def test_location_without_locality_at_startup_keeps_stored_values_without_
                              unique_id=f"location:{location_entity}")
     moving.add_to_hass(hass)
     key = f"{DOMAIN}.{moving.entry_id}"
+    saved_at = datetime(2030, 1, 1, tzinfo=UTC)
+    wall_clock = saved_at.timestamp() + 600
     hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": {
-        "saved_at": 1000.0, "result": {NOW_TEMP[0]: 13.8}, "forecast": [], "forecast_hour": [],
+        "saved_at": saved_at.timestamp(), "result": {NOW_TEMP[0]: 13.8, PUBLIC_TIME_H[0]: HOURLY_SOURCE_TIME},
+        "forecast": [], "forecast_hour": [STORED_HOURLY],
         "weathertype": "맑음",
     }}
     areas = []
@@ -629,7 +663,7 @@ async def test_location_without_locality_at_startup_keeps_stored_values_without_
         api.result = {NOW_TEMP[0]: 9.0}
 
     with patch.object(NWeatherAPI, "update", update), patch.object(
-        coordinator_module, "time", lambda: 1000.0 + 600
+        coordinator_module, "time", lambda: wall_clock
     ):
         assert await hass.config_entries.async_setup(moving.entry_id)
         await hass.async_block_till_done()
@@ -640,12 +674,24 @@ async def test_location_without_locality_at_startup_keeps_stored_values_without_
         assert temperature is not None
         state = hass.states.get(temperature)
         assert state is not None and float(state.state) == 13.8
+        hourly_id = er.async_get(hass).async_get_entity_id(
+            "sensor", DOMAIN, f"location_{moving.entry_id}:ForecastHourly",
+        )
+        assert hourly_id is not None
+        hourly = hass.states.get(hourly_id)
+        assert hourly is not None
+        assert hourly.attributes["forecast"][0]["naver_hourly_times"] == {
+            "ha_updated_at": saved_at.isoformat(), "naver_updated_at": HOURLY_SOURCE_TIME,
+        }
 
+        wall_clock += 60
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=11))
         await hass.async_block_till_done()
         assert areas == []
         state = hass.states.get(temperature)
         assert state is not None and float(state.state) == 13.8
+        retained = hass.states.get(hourly_id)
+        assert retained is not None and retained.attributes["forecast"] == hourly.attributes["forecast"]
 
         hass.states.async_set(location_entity, "synthetic", {"Locality": "테스트시", "Sub Locality": "첫동"})
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=22))

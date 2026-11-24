@@ -78,6 +78,16 @@ test("retained refresh uses the Home Assistant clock and includes a prior day", 
   }
 });
 
+test("hourly update times show the KST date and minute for valid instants only", () => {
+  assert.equal(model.formatHourlyUpdate("2030-01-01T14:59:00Z"), "2030.01.01. 23:59");
+  assert.equal(model.formatHourlyUpdate("2030-01-01T15:00:59.123456+00:00"), "2030.01.02. 00:00");
+  assert.equal(model.formatHourlyUpdate("2030-01-02T00:10:00+09:00"), "2030.01.02. 00:10");
+  for (const value of [undefined, null, "invalid", "", 0, false, {}, [],
+    "2030-01-02", "2030-01-02T00:10:00", "2030-02-30T00:10:00+09:00"]) {
+    assert.equal(model.formatHourlyUpdate(value), null);
+  }
+});
+
 test("a configured workday list replaces the weekend coloring", () => {
   assert.equal(model.labelRed(0, undefined, 6), true);
   assert.equal(model.labelRed(1, undefined, 0), true);

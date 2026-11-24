@@ -78,6 +78,7 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
 
     async def _async_update_data(self) -> dict[str, object]:
         """Refresh the API payload and expose it to all subscribed entities."""
+        self.update_interval = UPDATE_INTERVAL
         fetch: _FetchState | None = self.hass.data.get(f"{DOMAIN}_fetch")
         if fetch is None:
             fetch = self.hass.data[f"{DOMAIN}_fetch"] = _FetchState()
@@ -114,6 +115,7 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                             raise UpdateFailed("위치 센서의 위치 정보를 기다리는 중입니다.")
                         area, method = selection
                     try:
+                        fetch_started = monotonic()
                         if area is None:
                             await self.api.update()
                         else:
@@ -142,6 +144,9 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
             "weathertype": self.api.weathertype,
         }))
         self._store.async_delay_save(lambda: payload, 1)
+        # HA rounds the scheduling clock down to a whole second.
+        remaining = UPDATE_INTERVAL.total_seconds() - (monotonic() - fetch_started)
+        self.update_interval = timedelta(seconds=max(remaining, 0.0) + 1)
         return self.api.result
 
     async def async_shutdown(self) -> None:
@@ -188,6 +193,11 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
         self._retaining_data = True
         self.data = result
         return True
+
+    @property
+    def last_good_at(self) -> float | None:
+        """Return the wall-clock timestamp of the current successful payload."""
+        return self._last_good_at
 
     @property
     def retained_weather_updated_at(self) -> datetime | None:
