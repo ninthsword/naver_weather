@@ -691,19 +691,29 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertEqual(coordinator.last_good_refresh, 50_000.0 - 600)
 
     def test_restore_accepts_a_payload_without_a_weather_type(self):
-        payload = {"saved_at": 10_000.0 - 600, "result": {"NowTemp": "13.8"},
-                   "forecast": [], "forecast_hour": [], "weathertype": None}
-        api, coordinator = self._restore_case(payload)
-        with patch.object(coordinator_module, "time", return_value=10_000.0):
-            asyncio.run(coordinator.async_config_entry_first_refresh())
-        self.assertIsNone(api.weathertype)
-        self.assertEqual(api.result, {"NowTemp": "13.8"})
+        hourly_row = {"datetime": {"__datetime__": "2030-01-01T12:00:00+09:00"}, "native_wind_speed": 0}
+        for result, hourly in (({"NowTemp": "13.8"}, []), ({"NowTemp": 0}, []), ({}, [hourly_row])):
+            with self.subTest(result=result, hourly=hourly):
+                payload = {"saved_at": 10_000.0 - 600, "result": result, "forecast": [],
+                           "forecast_hour": hourly, "weathertype": None}
+                api, coordinator = self._restore_case(payload)
+                with patch.object(coordinator_module, "time", return_value=10_000.0):
+                    asyncio.run(coordinator.async_config_entry_first_refresh())
+                self.assertIsNone(api.weathertype)
+                self.assertEqual(api.result, result)
+                if hourly:
+                    self.assertEqual(api.forecast_hour[0]["native_wind_speed"], 0)
 
     def test_failed_first_refresh_without_usable_stored_payload_stays_not_ready(self):
-        recent = {"saved_at": 10_000.0 - 600, "result": {}, "forecast": [],
+        recent = {"saved_at": 10_000.0 - 600, "result": {"NowTemp": "13.8"}, "forecast": [],
                   "forecast_hour": [], "weathertype": ""}
         cases = {
             "nothing stored": None,
+            "empty weather": {**recent, "result": {}},
+            "time only": {**recent, "result": {"NowTemp": None}, "forecast_hour": [
+                {"datetime": {"__datetime__": "2030-01-01T12:00:00+09:00"},
+                 "native_temperature": None, "condition": None},
+            ]},
             "an hour old": {**recent, "saved_at": 10_000.0 - 3600},
             "from the future": {**recent, "saved_at": 10_000.0 + 1},
             "missing key": {key: value for key, value in recent.items() if key != "forecast"},
@@ -1175,6 +1185,8 @@ class LocationForecastContractTest(unittest.TestCase):
         session = Mock(get=AsyncMock(side_effect=get))
 
         def select_one(node, selector, *args):
+            if selector == "div.temperature_text":
+                return "15°"
             if selector == "div.weather_info > div > div > div.temperature_info > dl":
                 return summary
             return None
@@ -1283,7 +1295,7 @@ class LocationForecastContractTest(unittest.TestCase):
                 card = FakeNode(selections={"strong.title": [FakeNode("미세먼지")], "a[href]": [link]})
                 soup = Mock(
                     select=Mock(side_effect=lambda selector, card=card: [card] if selector == api_module.AIR_LINK_ITEM_SELECTOR else []),
-                    select_one=Mock(return_value=None),
+                    select_one=Mock(side_effect=lambda selector: FakeNode("15°") if selector == "div.temperature_text" else None),
                     find=Mock(return_value=None),
                 )
                 response = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
@@ -1350,7 +1362,7 @@ class LocationForecastContractTest(unittest.TestCase):
         coordinator = coordinator_module.NWeatherDataUpdateCoordinator(api.hass, api, api.entry)
         soup = Mock()
         soup.select.return_value = []
-        soup.select_one.return_value = None
+        soup.select_one.side_effect = lambda selector: FakeNode("15°") if selector == "div.temperature_text" else None
         soup.find.return_value = None
         session = Mock(get=AsyncMock(return_value=Mock(text=AsyncMock(return_value="<html></html>"))))
         with (

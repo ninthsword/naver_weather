@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from aiohttp import ClientResponseError, RequestInfo
+from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.data_entry_flow import FlowResultType
@@ -474,6 +474,146 @@ def _location_replies(locations):
                       f'<span class="num">{temperature + 3}</span></div></div></div>'),
         )
     }
+
+
+async def test_empty_coordinate_weather_uses_the_same_reading_address(hass, hass_storage, monkeypatch):
+    location_sensor = "sensor.synthetic_location"
+    primary_area = "가상시 시험구 합성3·4동"
+    named_area = "가상시 시험구 검증동"
+    location = {"Location": [0.5, 0.5], "Locality": "가상시 시험구", "Sub Locality": "검증동"}
+    hass.states.async_set(location_sensor, "synthetic", location)
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor, CONF_TODAY: True}
+    )
+    entry.add_to_hass(hass)
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: primary_area)
+    clock = 1_900_000_000.0
+    monkeypatch.setattr(coordinator_module, "time", lambda: clock)
+
+    primary_weather = BSE_URL.format(f"{primary_area} 날씨")
+    named_weather = BSE_URL.format(f"{named_area} 날씨")
+    named_air = BSE_URL.format(f"{named_area} 미세먼지")
+    missing = Mock(status=200, text=AsyncMock(return_value="<html><p>검색 결과</p></html>"))
+    replies = _location_replies([(named_area, "시험구 검증동", 0)])
+    replies[primary_weather] = missing
+    replies[BSE_URL.format(f"{primary_area} 미세먼지")] = missing
+
+    async def get(url, **_kwargs):
+        if url == primary_weather:
+            hass.states.async_set(location_sensor, "synthetic", {
+                "Location": [1.5, 1.5], "Locality": "다른시", "Sub Locality": "이동동",
+            })
+        return replies[url]
+
+    session = Mock(get=AsyncMock(side_effect=get))
+    monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    weather_id = registry.async_get_entity_id(
+        "weather", DOMAIN, f"location_{entry.entry_id}:Naver Weather Custom"
+    )
+    assert weather_id is not None
+    state = hass.states.get(weather_id)
+    assert state is not None
+    assert state.state == "sunny", "The captured sensor address must supply current weather"
+    assert state.attributes["temperature"] == 0
+    assert [request.args[0] for request in session.get.await_args_list] == [
+        primary_weather, named_weather, named_air,
+    ]
+
+    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    api = coordinator.api
+    assert api.result_area == f"{named_area} 날씨"
+    assert api.forecast[0]["temperature"] == 2
+    assert api.forecast_hour[0]["native_temperature"] == 1
+    assert coordinator.data[NDUST[0]] == "3"
+    assert coordinator.last_location_method == "sensor_address"
+
+    store_key = f"{DOMAIN}.{entry.entry_id}"
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    saved = hass_storage[store_key]["data"]
+    last_payload = coordinator.data
+    last_forecasts = api.forecast, api.forecast_hour
+    assert saved["saved_at"] == clock and saved["location_method"] == "sensor_address"
+
+    time_only = (
+        '<div class="open"><div class="graph_inner _hourly_weather"><ul>'
+        '<li class="_li"><dl><dt class="time">12시</dt></dl></li></ul></div></div>'
+    )
+    assert api_module.parse_hourly_forecast(
+        api_module.BeautifulSoup(time_only, "html.parser").select_one("div.open"),
+        datetime.now(api_module.KST),
+    )[0]["native_temperature"] is None
+    replies[primary_weather] = Mock(status=200, text=AsyncMock(return_value=time_only))
+    replies[named_weather] = missing
+    hass.states.async_set(location_sensor, "synthetic", location)
+    session.get.reset_mock()
+    clock += 30
+    await coordinator.async_refresh()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+
+    assert [request.args[0] for request in session.get.await_args_list] == [primary_weather, named_weather]
+    assert not coordinator.last_update_success and coordinator.has_recent_data
+    assert coordinator.data is api.result is last_payload
+    assert api.forecast is last_forecasts[0] and api.forecast_hour is last_forecasts[1]
+    assert coordinator.last_good_at == saved["saved_at"]
+    assert coordinator.last_location_method == saved["location_method"]
+    assert hass_storage[store_key]["data"] == saved
+
+
+@pytest.mark.parametrize("failure", ["same-address", "remembered-address", "403", "connection", "air"])
+async def test_current_location_does_not_retry_ineligible_alternates(hass, monkeypatch, failure):
+    location_sensor = "sensor.synthetic_location"
+    primary_area = "가상시 시험구 합성3·4동"
+    named_area = "가상시 시험구 검증동"
+    coordinate = {"Location": [0.5, 0.5]}
+    address = {"Locality": "가상시 시험구", "Sub Locality": "검증동"}
+    hass.states.async_set(location_sensor, "synthetic", coordinate | address)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
+    entry.add_to_hass(hass)
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: primary_area)
+
+    replies = _location_replies([(primary_area, "시험구 합성3·4동", 15), (named_area, "시험구 검증동", 14)])
+    primary_weather = BSE_URL.format(f"{primary_area} 날씨")
+    primary_air = BSE_URL.format(f"{primary_area} 미세먼지")
+
+    async def get(url, **_kwargs):
+        if failure == "connection" and url == primary_weather:
+            raise ClientConnectionError("synthetic weather connection failure")
+        return replies[url]
+
+    session = Mock(get=AsyncMock(side_effect=lambda url, **_: replies[url]))
+    monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    assert coordinator.last_location_method == "coordinate_boundary"
+    assert [request.args[0] for request in session.get.await_args_list] == [primary_weather, primary_air]
+    saved = coordinator.data
+
+    expected = [primary_weather]
+    if failure in {"same-address", "remembered-address"}:
+        primary_address = address | {"Sub Locality": "합성3·4동"} if failure == "same-address" else {}
+        hass.states.async_set(location_sensor, "synthetic", coordinate | primary_address)
+        replies[primary_weather] = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
+    elif failure == "403":
+        replies[primary_weather].raise_for_status.side_effect = _forbidden()
+    elif failure == "air":
+        replies[primary_air].raise_for_status.side_effect = _forbidden()
+        expected.append(primary_air)
+
+    session.get.reset_mock()
+    session.get.side_effect = get
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert [request.args[0] for request in session.get.await_args_list] == expected
+    assert not coordinator.last_update_success and coordinator.has_recent_data
+    assert coordinator.data is saved
+    assert coordinator.last_location_method == "coordinate_boundary"
 
 
 @pytest.mark.asyncio

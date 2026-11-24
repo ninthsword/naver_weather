@@ -4,12 +4,14 @@ import logging
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from typing import TYPE_CHECKING, Literal, Protocol, overload
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from aiohttp import ClientError, ClientTimeout
 from bs4.element import Tag
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .admin_area import location_coordinates, resolve_admin_area
 from .bs4_compat import BeautifulSoup
@@ -619,6 +621,40 @@ def re2keyWD(val):
 def eLog(val):
     _LOGGER.error(f"[{BRAND}] error : {val}")
 
+class EmptyWeatherResponse(UpdateFailed):
+    """A successful response did not contain usable weather."""
+
+
+def has_usable_weather(
+    temperature: object,
+    description: object,
+    weather_type: str | None,
+    daily: Sequence[object],
+    hourly: Sequence[object],
+) -> bool:
+    """Distinguish actual weather from a blank or time-only payload."""
+    if weather_type or (isinstance(description, str) and description.strip()):
+        return True
+    if isinstance(temperature, (int, float, str)) and not isinstance(temperature, bool):
+        try:
+            if isfinite(float(temperature)):
+                return True
+        except (OverflowError, ValueError):
+            pass
+    return any(
+        isinstance(row, Mapping) and any(
+            row.get(key) is not None
+            for key in (
+                "temperature", "templow", "native_temperature", "condition",
+                "precipitation_probability", "native_precipitation", "humidity",
+                "wind_bearing", "wind_speed", "native_wind_speed",
+            )
+        )
+        for forecast in (daily, hourly)
+        for row in forecast
+    )
+
+
 class NWeatherAPI:
     """NWeather API."""
 
@@ -675,12 +711,12 @@ class NWeatherAPI:
             return self._last_location_area, LocationMethod.REMEMBERED_ADDRESS
         return None
 
-    async def async_select_area(self) -> tuple[str, LocationMethod] | None:
-        """Select a query and its strategy from one reading."""
+    async def async_select_area(self) -> tuple[str, LocationMethod, str | None] | None:
+        """Select an area and optional fresh address from one reading."""
         location_entity = self.location_entity
         if location_entity is None:
             area = self.area
-            return (area, LocationMethod.FIXED_AREA) if area is not None else None
+            return (area, LocationMethod.FIXED_AREA, None) if area is not None else None
         state = self.hass.states.get(location_entity)
         attributes = state.attributes if state else {}
         named_area = self._named_location_area(attributes)
@@ -689,8 +725,12 @@ class NWeatherAPI:
             region = await self.hass.async_add_executor_job(resolve_admin_area, *coordinates)
             region = location_part(region)
             if region is not None:
-                return f"{region} 날씨", LocationMethod.COORDINATE_BOUNDARY
-        return named_area
+                area = f"{region} 날씨"
+                alternate = None
+                if named_area and named_area[1] == LocationMethod.SENSOR_ADDRESS and named_area[0] != area:
+                    alternate = named_area[0]
+                return area, LocationMethod.COORDINATE_BOUNDARY, alternate
+        return (*named_area, None) if named_area is not None else None
 
     @property
     def location_entity(self) -> str | None:
@@ -840,7 +880,7 @@ class NWeatherAPI:
                 selection = await self.async_select_area()
                 if selection is None:
                     raise ValueError(f"위치 센서 {self.location_entity}의 위치 정보가 없습니다.")
-                area, _ = selection
+                area, _, _ = selection
             url = BSE_URL.format(area)
             url_air = url.replace("날씨", "미세먼지")
 
@@ -869,16 +909,6 @@ class NWeatherAPI:
 
             soup = BeautifulSoup(weather_html, "html.parser")
 
-            #미세먼지
-            # A query of only the area and "미세먼지" often returns no local values.
-            url_air = self._local_air_url(soup, url) or url_air
-            air_html = await self._browser_page(session, url_air) if self.browser_url else None
-            if air_html is None:
-                air = await session.get(url_air, headers=hdr, timeout=ClientTimeout(total=30))
-                air.raise_for_status()
-                air_html = await air.text()
-
-            bs4air = BeautifulSoup(air_html, "html.parser")
             reference_time = datetime.now(KST)
 
             # 지역
@@ -1112,7 +1142,21 @@ class NWeatherAPI:
                     eLog(ex)
 
 
+            if not has_usable_weather(NowTemp, NowWeather, weathertype, forecast, forecast_hour):
+                raise EmptyWeatherResponse("네이버 날씨 응답에 유효한 날씨 데이터가 없습니다.")
+
             publication_times = parse_publication_times(soup, reference_time)
+
+            #미세먼지
+            # A query of only the area and "미세먼지" often returns no local values.
+            url_air = self._local_air_url(soup, url) or url_air
+            air_html = await self._browser_page(session, url_air) if self.browser_url else None
+            if air_html is None:
+                air = await session.get(url_air, headers=hdr, timeout=ClientTimeout(total=30))
+                air.raise_for_status()
+                air_html = await air.text()
+
+            bs4air = BeautifulSoup(air_html, "html.parser")
 
             # 미세먼지, 초미세먼지, 오존 지수
             FineDust           = self._bs4_select_one(bs4air, "div.state_info:nth-of-type(1) div.grade div.text_box > span.num")
@@ -1208,6 +1252,8 @@ class NWeatherAPI:
             
             _LOGGER.info(f"[{BRAND}] Update weather information -> {self.result}")
             
+        except EmptyWeatherResponse:
+            raise
         except Exception as ex:
             _LOGGER.error(f"[{BRAND}] Failed to update NWeather API status Error: {ex}")
             raise

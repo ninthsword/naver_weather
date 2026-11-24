@@ -12,8 +12,8 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api_nweather import NWeatherAPI
-from .const import BRAND, DOMAIN, LocationMethod
+from .api_nweather import EmptyWeatherResponse, NWeatherAPI, has_usable_weather
+from .const import BRAND, DOMAIN, NOW_TEMP, NOW_WEATHER, LocationMethod
 
 UPDATE_INTERVAL = timedelta(minutes=10)
 FETCH_GAP = 30.0
@@ -98,7 +98,7 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                         and monotonic() < fetch.last_end + FETCH_GAP
                     ):
                         continue
-                    area = None
+                    area = alternate = None
                     method = LocationMethod.FIXED_AREA
                     if self.api.location_entity is not None:
                         selection = await self.api.async_select_area()
@@ -113,13 +113,20 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                                 self._retaining_data = True
                                 return self.data
                             raise UpdateFailed("위치 센서의 위치 정보를 기다리는 중입니다.")
-                        area, method = selection
+                        area, method, alternate = selection
+                    fetch_started = monotonic()
                     try:
-                        fetch_started = monotonic()
                         if area is None:
                             await self.api.update()
                         else:
                             await self.api.update(area)
+                    except EmptyWeatherResponse:
+                        if alternate is None:
+                            raise
+                        if self._fetch_shutdown:
+                            return self.data
+                        await self.api.update(alternate)
+                        method = LocationMethod.SENSOR_ADDRESS
                     finally:
                         fetch.last_end = monotonic()
                         self._first_refresh = False
@@ -180,6 +187,9 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
             and isinstance(forecast, list)
             and isinstance(forecast_hour, list)
             and (weathertype is None or isinstance(weathertype, str))
+            and has_usable_weather(
+                result.get(NOW_TEMP[0]), result.get(NOW_WEATHER[0]), weathertype, forecast, forecast_hour
+            )
         ):
             return False
         self.api.result, self.api.forecast = result, forecast
