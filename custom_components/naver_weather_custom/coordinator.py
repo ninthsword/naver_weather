@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api_nweather import EmptyWeatherResponse, NWeatherAPI, has_usable_weather
 from .const import BRAND, DOMAIN, NOW_TEMP, NOW_WEATHER, LocationMethod
+from .query_area import is_strict_ancestor_query
 
 UPDATE_INTERVAL = timedelta(minutes=10)
 FETCH_GAP = 30.0
@@ -113,6 +114,13 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                                 return self.data
                             raise UpdateFailed("위치 센서의 위치 정보를 기다리는 중입니다.")
                         area, method, alternate = selection
+                        if (
+                            self.data is not None
+                            and self.has_recent_data
+                            and is_strict_ancestor_query(area, self.api.result_area)
+                        ):
+                            self._retaining_data = True
+                            return self.data
                     fetch_started = monotonic()
                     try:
                         if area is None:
@@ -124,6 +132,13 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                             raise
                         if self._fetch_shutdown:
                             return self.data
+                        if (
+                            area == self.api.result_area
+                            and self.data is not None
+                            and self.has_recent_data
+                            and is_strict_ancestor_query(alternate, area)
+                        ):
+                            raise
                         await self.api.update(alternate)
                         method = LocationMethod.SENSOR_ADDRESS
                     finally:

@@ -858,6 +858,164 @@ async def test_coordinate_move_commits_only_after_weather_and_air_succeed(hass, 
     await hass.async_block_till_done()
 
 
+@pytest.mark.parametrize(
+    ("region", "precise", "parent", "empty"),
+    [
+        pytest.param("서울특별시 중구 명동", "서울특별시 중구 명동", "서울특별시", False, id="seoul-parent-only"),
+        pytest.param("경상남도 창원시 성산구 대방동", "창원시 대방동", "경상남도 창원시 성산구", False,
+                     id="changwon-abbreviation"),
+        pytest.param("서울특별시 중구 명동", "서울특별시 중구 명동", "서울특별시 중구", True,
+                     id="same-coordinate-empty"),
+    ],
+)
+async def test_current_location_retains_precise_weather(hass, monkeypatch, region, precise, parent, empty):
+    location_entity = "sensor.synthetic_location"
+    coordinates = {"Location": [0.5, 0.5]}
+    parent_address = {"Locality": parent, "Sub Locality": "미확인동"}
+    degraded = parent_address | coordinates if empty else parent_address
+    hass.states.async_set(location_entity, "synthetic", coordinates)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_entity, CONF_TODAY: True})
+    entry.add_to_hass(hass)
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: region)
+
+    clock = 1000.0
+    wall_offset = 1_900_000_000
+    monkeypatch.setattr(coordinator_module, "monotonic", lambda: clock)
+    monkeypatch.setattr(coordinator_module, "time", lambda: clock + wall_offset)
+    monkeypatch.setattr(coordinator_module, "FETCH_GAP", 30.0)
+
+    precise_urls = [_search_url(f"{precise} {kind}") for kind in ("날씨", "미세먼지")]
+    parent_urls = [_search_url(f"{parent} {kind}") for kind in ("날씨", "미세먼지")]
+    replies = _location_replies([(precise, precise, 21), (parent, parent, 30)])
+    missing = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
+
+    def get(url, **_kwargs):
+        nonlocal clock
+        clock += 2
+        return replies[url]
+
+    session = Mock(get=AsyncMock(side_effect=get))
+    monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [call.args[0] for call in session.get.await_args_list] == precise_urls
+    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    api = coordinator.api
+    fetch = hass.data[f"{DOMAIN}_fetch"]
+    entity_ids = {
+        item.unique_id.rsplit(":", 1)[-1]: item.entity_id
+        for item in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    }
+    location_id = entity_ids[LOCATION[0]]
+    weather_id = entity_ids["Naver Weather Custom"]
+    daily_id, hourly_id = entity_ids["ForecastDaily"], entity_ids["ForecastHourly"]
+    payload, daily, hourly = coordinator.data, api.forecast, api.forecast_hour
+    daily_display = hass.states.get(daily_id).attributes["forecast"]
+    hourly_display = hass.states.get(hourly_id).attributes["forecast"]
+    assert daily_display[0]["temperature"] == 23 and hourly_display[0]["temperature"] == 22
+    last_fetch, last_refresh, last_success = fetch.last_end, coordinator.last_good_refresh, coordinator.last_good_at
+    assert last_fetch == last_refresh == clock and last_success == clock + wall_offset
+    assert hass.states.get(location_id).state == precise
+    assert ATTR_RETAINED_WEATHER_UPDATED_AT not in hass.states.get(weather_id).attributes
+
+    async def refresh(attributes):
+        session.get.reset_mock()
+        hass.states.async_set(location_entity, "synthetic", attributes)
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        return [call.args[0] for call in session.get.await_args_list]
+
+    fresh_reply = replies[precise_urls[0]]
+    if empty:
+        replies[precise_urls[0]] = missing
+    clock += 60
+    fetch_start = clock
+    expected_requests = precise_urls[:1] if empty else []
+    assert await refresh(degraded) == expected_requests, "Unexpected request while retaining precise weather"
+    assert coordinator.last_update_success is (not empty)
+    assert fetch.last_end == (fetch_start + 2 if empty else last_fetch)
+    assert coordinator.last_good_refresh == last_refresh
+    assert coordinator.last_good_at == last_success
+    assert coordinator.last_location_method == "coordinate_boundary"
+    assert api.result_area == f"{precise} 날씨"
+    assert coordinator.data is api.result is payload
+    assert api.forecast is daily and api.forecast_hour is hourly
+    assert payload[NDUST[0]] == "24"
+    assert hass.states.get(location_id).state == precise
+    retained = hass.states.get(weather_id)
+    assert retained.state == "sunny" and retained.attributes["temperature"] == 21
+    assert retained.attributes[ATTR_RETAINED_WEATHER_UPDATED_AT] == datetime.fromtimestamp(last_success, UTC).isoformat()
+    assert hass.states.get(daily_id).attributes["forecast"] == daily_display
+    assert hass.states.get(hourly_id).attributes["forecast"] == hourly_display
+
+    replies[precise_urls[0]] = fresh_reply
+    clock += 60
+    assert await refresh(coordinates) == precise_urls
+    assert coordinator.last_update_success and coordinator.last_good_refresh == clock
+    assert coordinator.last_good_at == clock + wall_offset
+    assert coordinator.last_location_method == "coordinate_boundary"
+    assert hass.states.get(location_id).state == precise
+    assert ATTR_RETAINED_WEATHER_UPDATED_AT not in hass.states.get(weather_id).attributes
+
+    clock += coordinator_module.STALE_DATA_LIMIT.total_seconds()
+    if empty:
+        replies[precise_urls[0]] = missing
+    assert await refresh(degraded) == expected_requests + parent_urls
+    assert coordinator.last_update_success and coordinator.last_good_refresh == clock
+    assert coordinator.last_good_at == clock + wall_offset
+    assert coordinator.last_location_method == "sensor_address"
+    assert hass.states.get(location_id).state == parent
+    assert hass.states.get(weather_id).attributes["temperature"] == 30
+    assert ATTR_RETAINED_WEATHER_UPDATED_AT not in hass.states.get(weather_id).attributes
+
+
+async def test_current_location_accepts_parent_on_first_lookup_and_after_empty_sibling(hass, monkeypatch):
+    location_entity = "sensor.synthetic_location"
+    parent = "서울특별시 중구"
+    first, sibling = f"{parent} 명동", f"{parent} 소공동"
+    parent_address = {"Locality": parent}
+    hass.states.async_set(location_entity, "synthetic", parent_address)
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_entity})
+    entry.add_to_hass(hass)
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda lat, _lon: first if lat == 0.5 else sibling)
+
+    parent_urls = [_search_url(f"{parent} {kind}") for kind in ("날씨", "미세먼지")]
+    first_urls = [_search_url(f"{first} {kind}") for kind in ("날씨", "미세먼지")]
+    sibling_weather = _search_url(f"{sibling} 날씨")
+    replies = _location_replies([(parent, parent, 30), (first, first, 21)])
+    replies[sibling_weather] = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
+    session = Mock(get=AsyncMock(side_effect=lambda url, **_kwargs: replies[url]))
+    monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    registry = er.async_get(hass)
+    location_id = registry.async_get_entity_id("sensor", DOMAIN, f"location_{entry.entry_id}:{LOCATION[0]}")
+    weather_id = registry.async_get_entity_id("weather", DOMAIN, f"location_{entry.entry_id}:Naver Weather Custom")
+    assert location_id is not None and weather_id is not None
+
+    assert [call.args[0] for call in session.get.await_args_list] == parent_urls
+    assert coordinator.last_update_success and coordinator.last_location_method == "sensor_address"
+    assert hass.states.get(location_id).state == parent
+    assert ATTR_RETAINED_WEATHER_UPDATED_AT not in hass.states.get(weather_id).attributes
+
+    hass.states.async_set(location_entity, "synthetic", parent_address | {"Location": [0.5, 0.5]})
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert coordinator.api.result_area == f"{first} 날씨"
+    assert hass.states.get(location_id).state == first
+
+    hass.states.async_set(location_entity, "synthetic", parent_address | {"Location": [1.5, 1.5]})
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert [call.args[0] for call in session.get.await_args_list] == parent_urls + first_urls + [
+        sibling_weather, *parent_urls,
+    ]
+    assert coordinator.last_update_success and coordinator.last_location_method == "sensor_address"
+    assert hass.states.get(location_id).state == parent
+    assert ATTR_RETAINED_WEATHER_UPDATED_AT not in hass.states.get(weather_id).attributes
+
+
 async def test_fresh_coordinate_weather_gets_retained_timestamp_during_no_fetch_hold(hass, monkeypatch):
     location_entity = "sensor.synthetic_coordinates"
     coordinates = {"Location": [37.56360, 126.98220]}

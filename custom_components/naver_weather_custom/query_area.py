@@ -34,11 +34,12 @@ _PROVINCE_ALIASES = {
 }
 # Changwon City Library documents the legal area's spelling and hierarchy.
 _CHANGWON_DONG = "경상남도 창원시 성산구 대방동"
+_CHANGWON_DONG_QUERY_LABEL = "창원시 대방동"
 # Seoul Metropolitan Government's public subway map names Seoul Station.
 _FIXED_PLACES = {
     ("서울역",): "서울역",
     ("seoul", "station"): "서울역",
-    ("창원시", "대방동"): "창원시 대방동",
+    ("창원시", "대방동"): _CHANGWON_DONG_QUERY_LABEL,
 }
 _DETAIL_START = re.compile(
     r"(?:[+-]?\d|산\s*\d|\S+(?:대로|로|길|아파트)(?:\s|$)|"
@@ -76,7 +77,7 @@ class AreaCatalog:
                 prefix = path[:depth]
                 label = " ".join(prefix)
                 if label == _CHANGWON_DONG:
-                    label = "창원시 대방동"
+                    label = _CHANGWON_DONG_QUERY_LABEL
                 # An abbreviated hierarchy can omit some of its parent tiers.
                 for size in range(depth):
                     for parents in combinations(prefix[:-1], size):
@@ -171,6 +172,18 @@ def public_areas() -> AreaCatalog:
 def search_query(area: str, kind: str = DEFAULT_AREA) -> str:
     """Add a fixed query keyword to a previously verified label."""
     return kind if area == DEFAULT_AREA else f"{area} {kind}"
+
+
+def is_strict_ancestor_query(parent_query: str, child_query: str | None) -> bool:
+    """Compare the full public paths of two canonical weather queries."""
+    if child_query is None:
+        return False
+    suffix = f" {DEFAULT_AREA}"
+    parent = parent_query.removesuffix(suffix)
+    child = child_query.removesuffix(suffix)
+    parent_parts = (_CHANGWON_DONG if parent == _CHANGWON_DONG_QUERY_LABEL else parent).split()
+    child_parts = (_CHANGWON_DONG if child == _CHANGWON_DONG_QUERY_LABEL else child).split()
+    return len(parent_parts) < len(child_parts) and parent_parts == child_parts[:len(parent_parts)]
 
 
 def search_url(area: str, kind: str = DEFAULT_AREA) -> str:
