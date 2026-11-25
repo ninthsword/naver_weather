@@ -16,6 +16,19 @@ _RING_HEADER = struct.Struct("<Iii")
 _DELTA = struct.Struct("<hh")
 
 
+def public_admin_labels() -> tuple[str, ...]:
+    """Read the public names from the same dataset as the coordinate resolver."""
+    try:
+        with closing(sqlite3.connect(_DATABASE.as_uri() + "?mode=ro&immutable=1", uri=True)) as database:
+            if database.execute("PRAGMA user_version").fetchone() == (_FORMAT_VERSION,):
+                return tuple(
+                    region for region, in database.execute("SELECT region FROM areas") if isinstance(region, str)
+                )
+    except (sqlite3.Error, OSError):
+        pass
+    return ()
+
+
 def location_coordinates(value: object) -> tuple[float, float] | None:
     """Read a finite WGS84 pair from the Companion sensor's Location attribute."""
     if not isinstance(value, (list, tuple)) or len(value) != 2:

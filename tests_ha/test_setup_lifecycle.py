@@ -1,8 +1,10 @@
 """Exercise actual HA setup, refresh, forecast services, and unload offline."""
 
+import logging
 from asyncio import Event
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import quote_plus
 
 import pytest
 from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
@@ -23,6 +25,7 @@ from yarl import URL
 
 from custom_components.naver_weather_custom import api_nweather as api_module
 from custom_components.naver_weather_custom import coordinator as coordinator_module
+from custom_components.naver_weather_custom import query_area
 from custom_components.naver_weather_custom.api_nweather import NWeatherAPI
 from custom_components.naver_weather_custom.const import (
     ATTR_RETAINED_WEATHER_UPDATED_AT,
@@ -39,6 +42,11 @@ from custom_components.naver_weather_custom.const import (
 )
 from custom_components.naver_weather_custom.sensor import NWeatherForecastSensor
 from custom_components.naver_weather_custom.weather import NWeatherMain
+
+
+def _search_url(query: str) -> str:
+    return BSE_URL.format(quote_plus(query))
+
 
 HOURLY_SOURCE_TIME = "2030-01-01T08:50:00+09:00"
 STORED_HOURLY = {
@@ -389,10 +397,10 @@ async def test_forecast_sensors_match_services_on_setup_and_clear_on_weather_rem
 @pytest.mark.asyncio
 async def test_location_queries_change_on_refresh_while_all_entry_ids_stay_stable(hass):
     location_entity = "sensor.synthetic_location"
-    hass.states.async_set(location_entity, "synthetic", {"Locality": "테스트시", "Sub Locality": "첫동"})
+    hass.states.async_set(location_entity, "synthetic", {"Locality": "서울특별시 중구", "Sub Locality": "명동"})
     moving = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_entity, CONF_TODAY: True},
                              unique_id=f"location:{location_entity}")
-    fixed = MockConfigEntry(domain=DOMAIN, data={CONF_AREA: "고정시"}, unique_id="고정시")
+    fixed = MockConfigEntry(domain=DOMAIN, data={CONF_AREA: "대전광역시"}, unique_id="대전광역시")
     moving.add_to_hass(hass)
     fixed.add_to_hass(hass)
     queries = []
@@ -411,31 +419,105 @@ async def test_location_queries_change_on_refresh_while_all_entry_ids_stay_stabl
         fixed_ids = {item.unique_id: item.entity_id for item in er.async_entries_for_config_entry(registry, fixed.entry_id)}
         keys = {*WEATHER_INFO, "ForecastHourly", "ForecastDaily", "Naver Weather Custom"}
         assert set(moving_ids) == {f"location_{moving.entry_id}:{key}" for key in keys}
-        assert set(fixed_ids) == {f"고정시 날씨:{key}" for key in keys}
+        assert set(fixed_ids) == {f"대전광역시 날씨:{key}" for key in keys}
         devices = dr.async_get(hass)
         moving_device = devices.async_get_device_by_identifier((DOMAIN, f"location_{moving.entry_id}"), moving.entry_id)
-        fixed_device = devices.async_get_device_by_identifier((DOMAIN, "고정시 날씨"), fixed.entry_id)
+        fixed_device = devices.async_get_device_by_identifier((DOMAIN, "대전광역시 날씨"), fixed.entry_id)
         assert moving_device is not None and moving_device.name == "Naver Weather Custom 현재 위치"
         assert moving_device.configuration_url is None
-        assert fixed_device is not None and fixed_device.name == "Naver Weather Custom 고정시 날씨"
-        assert fixed_device.configuration_url == BSE_URL.format("고정시 날씨")
+        assert fixed_device is not None and fixed_device.name == "Naver Weather Custom 대전광역시 날씨"
+        assert fixed_device.configuration_url == _search_url("대전광역시 날씨")
         weather_id = moving_ids[f"location_{moving.entry_id}:Naver Weather Custom"]
         assert hass.states.get(weather_id) is not None
         moving_weather = hass.data[DOMAIN]["api"][moving.entry_id].weather_entity
         assert moving_weather is not None and moving_weather.entity_id == weather_id
         assert moving_weather.name == "현재 위치"
 
-        hass.states.async_set(location_entity, "synthetic", {"Locality": "다른시", "Sub Locality": "다음동"})
+        hass.states.async_set(location_entity, "synthetic", {"Locality": "부산광역시 해운대구", "Sub Locality": "중1동"})
         coordinator = hass.data[DOMAIN]["coordinators"][moving.entry_id]
         await coordinator.async_refresh()
         await hass.async_block_till_done()
-        assert sorted(queries[:2]) == sorted([(moving.entry_id, "테스트시 첫동 날씨"), (fixed.entry_id, "고정시 날씨")])
-        assert queries[2:] == [(moving.entry_id, "다른시 다음동 날씨")]
+        assert sorted(queries[:2]) == sorted([(moving.entry_id, "서울특별시 중구 명동 날씨"), (fixed.entry_id, "대전광역시 날씨")])
+        assert queries[2:] == [(moving.entry_id, "부산광역시 해운대구 중1동 날씨")]
         assert moving_ids == {item.unique_id: item.entity_id for item in er.async_entries_for_config_entry(registry, moving.entry_id)}
         assert fixed_ids == {item.unique_id: item.entity_id for item in er.async_entries_for_config_entry(registry, fixed.entry_id)}
         for entry in (moving, fixed):
             assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("public_area", ["서울특별시 중구 명동", None])
+async def test_failed_first_refresh_sanitizes_legacy_device_link_and_ha_logs(
+    hass, caplog, monkeypatch, public_area,
+):
+    marker = "비공개시험표식"
+    raw = f"{public_area} 734호 {marker}" if public_area else f"{marker} 734호"
+    entry = MockConfigEntry(domain=DOMAIN, title=raw, data={CONF_AREA: raw}, unique_id="legacy-area")
+    entry.add_to_hass(hass)
+    entry_id = entry.entry_id
+    identifier = f"{raw} 날씨"
+    device_registry = dr.async_get(hass)
+    device = device_registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={(DOMAIN, identifier)},
+        name=f"Naver Weather Custom {identifier}",
+        configuration_url=_search_url(f"{raw} 날씨"),
+    )
+    device_registry.async_update_device(device.id, name_by_user="사용자 지정 기기")
+    entity_registry = er.async_get(hass)
+    unique_id = f"{identifier}:Naver Weather Custom"
+    entity = entity_registry.async_get_or_create(
+        "weather", DOMAIN, unique_id, suggested_object_id="legacy_weather",
+        config_entry=entry, device_id=device.id,
+    )
+    response = AsyncMock(side_effect=ClientConnectionError(f"{marker} transport exception"))
+    get_session = Mock(return_value=Mock(get=response))
+    monkeypatch.setattr(api_module, "async_get_clientsession", get_session)
+    monkeypatch.setattr(hass.bus, "_debug", True)
+    core_logger = logging.getLogger("homeassistant.core")
+    original_filters = tuple(core_logger.filters)
+    original_update = dr.DeviceRegistry.async_update_device
+    events = []
+    hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, lambda event: events.append(event.data))
+
+    def observe_update(registry, *args, **kwargs):
+        core_logger.debug("unrelated synthetic registry debug")
+        return original_update(registry, *args, **kwargs)
+
+    monkeypatch.setattr(dr.DeviceRegistry, "async_update_device", observe_update)
+    with caplog.at_level(logging.DEBUG):
+        await hass.config_entries.async_setup(entry_id)
+        await hass.async_block_till_done()
+    assert tuple(core_logger.filters) == original_filters
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.entry_id == entry_id and entry.unique_id == "legacy-area"
+    assert entity_registry.async_get_entity_id("weather", DOMAIN, unique_id) == entity.entity_id
+    assert entry.title == (public_area or "네이버 날씨")
+    assert entry.data[CONF_AREA] == raw
+    cleaned = device_registry.async_get(device.id)
+    assert isinstance(cleaned, dr.DeviceEntry) and cleaned.identifiers == {(DOMAIN, identifier)}
+    assert cleaned.configuration_url == (_search_url(f"{public_area} 날씨") if public_area else None)
+    expected_name = f"{public_area} 날씨" if public_area else "날씨"
+    assert cleaned.name == f"Naver Weather Custom {expected_name}"
+    assert cleaned.name_by_user == "사용자 지정 기기"
+    if public_area is None:
+        get_session.assert_not_called()
+        response.assert_not_awaited()
+    else:
+        get_session.assert_called_once_with(hass)
+        response.assert_awaited_once()
+        assert response.await_args is not None
+        assert response.await_args.args == (_search_url(f"{public_area} 날씨"),)
+        assert response.await_args.kwargs["allow_redirects"] is False
+    assert marker not in caplog.text
+    assert quote_plus(marker) not in caplog.text
+    assert "transport exception" not in caplog.text
+    assert "이전 값 생략" in caplog.text
+    assert "unrelated synthetic registry debug" in caplog.text
+    assert any(
+        event["action"] == "update" and event["device_id"] == device.id
+        and event["changes"].get("name") == f"Naver Weather Custom {identifier}"
+        for event in events
+    )
 
 
 def _location_weather_markup(location, temperature):
@@ -466,7 +548,7 @@ def _location_weather_markup(location, temperature):
 
 def _location_replies(locations):
     return {
-        BSE_URL.format(f"{query} {kind}"): Mock(text=AsyncMock(return_value=markup))
+        _search_url(f"{query} {kind}"): Mock(status=200, text=AsyncMock(return_value=markup))
         for query, title, temperature in locations
         for kind, markup in (
             ("날씨", _location_weather_markup(title, temperature)),
@@ -476,11 +558,87 @@ def _location_replies(locations):
     }
 
 
+@pytest.mark.parametrize("rename", [False, True])
+async def test_temporary_catalog_failure_retries_with_the_same_api_and_keeps_user_names(
+    hass, hass_storage, caplog, monkeypatch, rename,
+):
+    raw = "서울 중구 명동"
+    canonical = "서울특별시 중구 명동"
+    entry = MockConfigEntry(domain=DOMAIN, title=raw, data={CONF_AREA: raw}, unique_id="legacy-catalog")
+    entry.add_to_hass(hass)
+    identifier = f"{raw} 날씨"
+    device_registry, entity_registry = dr.async_get(hass), er.async_get(hass)
+    device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, identifier)},
+        name=f"Naver Weather Custom {identifier}", configuration_url=_search_url(identifier),
+    )
+    device_registry.async_update_device(device.id, name_by_user="사용자 지정 기기")
+    entity_unique_id = f"{identifier}:Naver Weather Custom"
+    entity = entity_registry.async_get_or_create(
+        "weather", DOMAIN, entity_unique_id, suggested_object_id="legacy_catalog_weather",
+        config_entry=entry, device_id=device.id,
+    )
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": {
+        "saved_at": 1000.0, "result": {NOW_TEMP[0]: 13.8},
+        "forecast": [], "forecast_hour": [], "weathertype": "",
+    }}
+    monkeypatch.setattr(coordinator_module, "time", lambda: 1100.0)
+    ready = False
+    read_regions = query_area.public_admin_labels
+
+    def load_regions():
+        return read_regions() if ready else ()
+
+    monkeypatch.setattr(query_area, "public_admin_labels", load_regions)
+    query_area._complete_catalog.cache_clear()
+    replies = _location_replies([(canonical, "중구 명동", 18)])
+    get = AsyncMock(side_effect=lambda url, **_kwargs: replies[url])
+    get_session = Mock(return_value=Mock(get=get))
+    monkeypatch.setattr(api_module, "async_get_clientsession", get_session)
+    monkeypatch.setattr(hass.bus, "_debug", True)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+        coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+        assert coordinator.has_recent_data and coordinator.data[NOW_TEMP[0]] == 13.8
+        assert entry.title == "네이버 날씨" and entry.data["catalog_title_source"] == "data"
+        assert raw not in caplog.text
+        get_session.assert_not_called()
+        device_entry = device_registry.async_get(device.id)
+        assert isinstance(device_entry, dr.DeviceEntry) and device_entry.configuration_url is None
+        assert device_entry.name == "Naver Weather Custom 날씨"
+        if rename:
+            hass.config_entries.async_update_entry(entry, title="사용자 지정 항목")
+
+        ready = True
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert coordinator.last_update_success and coordinator.data[NOW_TEMP[0]] == "18"
+        assert entry.title == ("사용자 지정 항목" if rename else raw)
+        assert "catalog_title_source" not in entry.data
+        assert entry.unique_id == "legacy-catalog" and entry.data[CONF_AREA] == raw
+        assert entity_registry.async_get_entity_id("weather", DOMAIN, entity_unique_id) == entity.entity_id
+        device_entry = device_registry.async_get(device.id)
+        assert isinstance(device_entry, dr.DeviceEntry) and device_entry.identifiers == {(DOMAIN, identifier)}
+        assert device_entry.name == f"Naver Weather Custom {canonical} 날씨"
+        assert device_entry.name_by_user == "사용자 지정 기기"
+        assert device_entry.configuration_url == _search_url(f"{canonical} 날씨")
+        assert [call.args[0] for call in get.await_args_list] == [
+            _search_url(f"{canonical} 날씨"), _search_url(f"{canonical} 미세먼지"),
+        ]
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+    finally:
+        query_area._complete_catalog.cache_clear()
+
+
 async def test_empty_coordinate_weather_uses_the_same_reading_address(hass, hass_storage, monkeypatch):
     location_sensor = "sensor.synthetic_location"
-    primary_area = "가상시 시험구 합성3·4동"
-    named_area = "가상시 시험구 검증동"
-    location = {"Location": [0.5, 0.5], "Locality": "가상시 시험구", "Sub Locality": "검증동"}
+    primary_area = "서울특별시 종로구 종로1·2·3·4가동"
+    named_area = "서울특별시 종로구 사직동"
+    location = {"Location": [0.5, 0.5], "Locality": "서울특별시 종로구", "Sub Locality": "사직동"}
     hass.states.async_set(location_sensor, "synthetic", location)
     entry = MockConfigEntry(
         domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor, CONF_TODAY: True}
@@ -490,18 +648,18 @@ async def test_empty_coordinate_weather_uses_the_same_reading_address(hass, hass
     clock = 1_900_000_000.0
     monkeypatch.setattr(coordinator_module, "time", lambda: clock)
 
-    primary_weather = BSE_URL.format(f"{primary_area} 날씨")
-    named_weather = BSE_URL.format(f"{named_area} 날씨")
-    named_air = BSE_URL.format(f"{named_area} 미세먼지")
+    primary_weather = _search_url(f"{primary_area} 날씨")
+    named_weather = _search_url(f"{named_area} 날씨")
+    named_air = _search_url(f"{named_area} 미세먼지")
     missing = Mock(status=200, text=AsyncMock(return_value="<html><p>검색 결과</p></html>"))
-    replies = _location_replies([(named_area, "시험구 검증동", 0)])
+    replies = _location_replies([(named_area, "종로구 사직동", 0)])
     replies[primary_weather] = missing
-    replies[BSE_URL.format(f"{primary_area} 미세먼지")] = missing
+    replies[_search_url(f"{primary_area} 미세먼지")] = missing
 
     async def get(url, **_kwargs):
         if url == primary_weather:
             hass.states.async_set(location_sensor, "synthetic", {
-                "Location": [1.5, 1.5], "Locality": "다른시", "Sub Locality": "이동동",
+                "Location": [1.5, 1.5], "Locality": "부산광역시 해운대구", "Sub Locality": "중2동",
             })
         return replies[url]
 
@@ -568,18 +726,18 @@ async def test_empty_coordinate_weather_uses_the_same_reading_address(hass, hass
 @pytest.mark.parametrize("failure", ["same-address", "remembered-address", "403", "connection", "air"])
 async def test_current_location_does_not_retry_ineligible_alternates(hass, monkeypatch, failure):
     location_sensor = "sensor.synthetic_location"
-    primary_area = "가상시 시험구 합성3·4동"
-    named_area = "가상시 시험구 검증동"
+    primary_area = "서울특별시 종로구 종로1·2·3·4가동"
+    named_area = "서울특별시 종로구 사직동"
     coordinate = {"Location": [0.5, 0.5]}
-    address = {"Locality": "가상시 시험구", "Sub Locality": "검증동"}
+    address = {"Locality": "서울특별시 종로구", "Sub Locality": "사직동"}
     hass.states.async_set(location_sensor, "synthetic", coordinate | address)
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
     entry.add_to_hass(hass)
     monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: primary_area)
 
-    replies = _location_replies([(primary_area, "시험구 합성3·4동", 15), (named_area, "시험구 검증동", 14)])
-    primary_weather = BSE_URL.format(f"{primary_area} 날씨")
-    primary_air = BSE_URL.format(f"{primary_area} 미세먼지")
+    replies = _location_replies([(primary_area, "종로구 종로1·2·3·4가동", 15), (named_area, "종로구 사직동", 14)])
+    primary_weather = _search_url(f"{primary_area} 날씨")
+    primary_air = _search_url(f"{primary_area} 미세먼지")
 
     async def get(url, **_kwargs):
         if failure == "connection" and url == primary_weather:
@@ -597,13 +755,13 @@ async def test_current_location_does_not_retry_ineligible_alternates(hass, monke
 
     expected = [primary_weather]
     if failure in {"same-address", "remembered-address"}:
-        primary_address = address | {"Sub Locality": "합성3·4동"} if failure == "same-address" else {}
+        primary_address = address | {"Sub Locality": "종로1·2·3·4가동"} if failure == "same-address" else {}
         hass.states.async_set(location_sensor, "synthetic", coordinate | primary_address)
         replies[primary_weather] = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
     elif failure == "403":
-        replies[primary_weather].raise_for_status.side_effect = _forbidden()
+        replies[primary_weather].status = 403
     elif failure == "air":
-        replies[primary_air].raise_for_status.side_effect = _forbidden()
+        replies[primary_air].status = 403
         expected.append(primary_air)
 
     session.get.reset_mock()
@@ -624,12 +782,11 @@ async def test_coordinate_move_commits_only_after_weather_and_air_succeed(hass, 
     hass.states.async_set(location_entity, "synthetic", {"Location": [37.56656, 126.97814]})
     first, second = "중구 명동", "중구 소공동"
     urls = {
-        (location, kind): BSE_URL.format(f"서울특별시 {location} {kind}")
+        (location, kind): _search_url(f"서울특별시 {location} {kind}")
         for location in (first, second) for kind in ("날씨", "미세먼지")
     }
     replies = _location_replies([(f"서울특별시 {first}", first, 21), (f"서울특별시 {second}", second, 28)])
-    rejected_air = Mock()
-    rejected_air.raise_for_status.side_effect = _forbidden()
+    rejected_air = Mock(status=403, text=AsyncMock())
     second_air_url = urls[second, "미세먼지"]
     second_air = replies[second_air_url]
     replies[second_air_url] = rejected_air
@@ -664,7 +821,8 @@ async def test_coordinate_move_commits_only_after_weather_and_air_succeed(hass, 
     await flush_storage()
     assert not coordinator.last_update_success
     replies[urls[second, "날씨"]].text.assert_awaited_once_with()
-    rejected_air.raise_for_status.assert_called_once_with()
+    rejected_air.text.assert_not_awaited()
+    rejected_air.release.assert_called_once_with()
     assert coordinator.data is payload and api.result is payload
     assert api.result[LOCATION[0]] == first and api.forecast is daily and api.forecast_hour is hourly
     assert hass_storage[save_key]["data"] == saved and coordinator.last_good_refresh == last_good_refresh
@@ -749,7 +907,7 @@ async def test_native_diagnostics_only_returns_the_entrys_committed_location_met
     hass.states.async_set(coordinate_sensor, "synthetic", {
         "Location": [37.56360, 126.98220], "Locality": "서울특별시", "Sub Locality": "중구",
     })
-    hass.states.async_set(address_sensor, "synthetic", {"Locality": "합성시", "Sub Locality": "합성동"})
+    hass.states.async_set(address_sensor, "synthetic", {"Locality": "광주광역시 동구", "Sub Locality": "충장동"})
     entries = [
         MockConfigEntry(
             domain=DOMAIN, data={CONF_LOCATION_ENTITY: sensor},
@@ -758,7 +916,7 @@ async def test_native_diagnostics_only_returns_the_entrys_committed_location_met
         for sensor in (coordinate_sensor, address_sensor)
     ]
     replies = _location_replies([
-        ("서울특별시 중구 소공동", "중구 소공동", 21), ("합성시 합성동", "합성시 합성동", 28),
+        ("서울특별시 중구 소공동", "중구 소공동", 21), ("광주광역시 동구 충장동", "광주광역시 동구 충장동", 28),
     ])
     session = Mock(get=AsyncMock(side_effect=lambda url, **_: replies[url]))
     monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
@@ -833,10 +991,10 @@ async def test_location_without_locality_at_startup_keeps_stored_values_without_
         retained = hass.states.get(hourly_id)
         assert retained is not None and retained.attributes["forecast"] == hourly.attributes["forecast"]
 
-        hass.states.async_set(location_entity, "synthetic", {"Locality": "테스트시", "Sub Locality": "첫동"})
+        hass.states.async_set(location_entity, "synthetic", {"Locality": "서울특별시 중구", "Sub Locality": "명동"})
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=22))
         await hass.async_block_till_done()
-        assert areas == ["테스트시 첫동 날씨"]
+        assert areas == ["서울특별시 중구 명동 날씨"]
         state = hass.states.get(temperature)
         assert state is not None and float(state.state) == 9.0
         assert not [r for r in caplog.records if r.levelname == "ERROR" and DOMAIN in r.name]
@@ -885,7 +1043,7 @@ async def test_location_without_locality_expiring_stored_values_become_unavailab
 @pytest.mark.asyncio
 async def test_location_config_flow_stores_only_sensor_and_today_and_rejects_duplicates(hass):
     location_entity = "sensor.synthetic_location"
-    hass.states.async_set(location_entity, "synthetic", {"Locality": "테스트시 &"})
+    hass.states.async_set(location_entity, "synthetic", {"Locality": "서울특별시 중구 &"})
     with patch("custom_components.naver_weather_custom.async_setup_entry", return_value=True):
         flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
         assert flow["type"] is FlowResultType.FORM
@@ -923,7 +1081,7 @@ async def test_location_config_flow_requires_an_existing_sensor_with_normalized_
 @pytest.mark.parametrize("fixed_area", ["", "날씨"])
 async def test_location_and_default_fixed_area_config_flows_coexist_in_either_order(hass, location_first, fixed_area):
     location_entity = "sensor.synthetic_location"
-    hass.states.async_set(location_entity, "synthetic", {"Locality": "테스트시"})
+    hass.states.async_set(location_entity, "synthetic", {"Locality": "서울특별시 중구"})
     inputs = [{CONF_LOCATION_ENTITY: location_entity}, {CONF_AREA: fixed_area}]
     if not location_first:
         inputs.reverse()

@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import BSE_URL, DEVICE_REG, DEVICE_UNREG, DOMAIN
+from .const import DEVICE_REG, DEVICE_UNREG, DOMAIN
 from .coordinator import NWeatherDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,12 +32,11 @@ class NWeatherBase:
             "identifiers": {(DOMAIN, self.area)},
             "manufacturer": self.api.brand_name,
             "model": f"{self.api.model}_{self.api.version}",
-            "name": f"{self.api.brand_name} {self.area}",
+            "name": self.api.device_name,
             "sw_version": self.api.version,
-            "configuration_url": BSE_URL.format(self.area),
+            "configuration_url": self.api.configuration_url,
         }
         if self.api.location_entity is not None:
-            self._attr_device_info["name"] = f"{self.api.brand_name} 현재 위치"
             self._attr_device_info.pop("configuration_url")
         self.api.init_device(self.unique_id)
         self.register = self.api.get_device(self.unique_id, DEVICE_REG)

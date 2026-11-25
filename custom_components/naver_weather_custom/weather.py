@@ -230,12 +230,10 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
         if not self.api.get_data(self.unique_id):
             self.api.set_data(self.unique_id, True)
             return self.device[0] + " " + str(self.api.count)
-        elif self.api.location_entity is not None:
+        if self.api.location_entity is not None:
             return "현재 위치"
-        elif self.area != "날씨":
-            return self.area.split(" 날씨")[0]
-        else:
-            return self.device[1]
+        area = self.api.fixed_area
+        return area if area is not None and area != "날씨" else self.device[1]
 
     # HA declares a cached descriptor; retain this integration's property semantics.
     @property

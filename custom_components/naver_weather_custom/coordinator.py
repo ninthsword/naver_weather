@@ -107,8 +107,7 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                         if selection is None:
                             if self.data is not None and self.has_recent_data:
                                 self.logger.debug(
-                                    "위치 센서 %s의 위치 정보를 기다리는 동안 현재 데이터를 유지합니다.",
-                                    self.api.location_entity,
+                                    "위치 센서의 위치 정보를 기다리는 동안 현재 데이터를 유지합니다.",
                                 )
                                 self._retaining_data = True
                                 return self.data

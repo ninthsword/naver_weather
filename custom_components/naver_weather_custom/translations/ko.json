@@ -2,6 +2,7 @@
     "title": "\uB124\uC774\uBC84 \uB0A0\uC528",
     "config": {
         "abort": {
+            "invalid_area": "공개 행정구역명 또는 지원하는 공개 장소명을 입력하세요.",
             "single_instance_allowed": "\uC774\uBBF8 \uC874\uC7AC\uD569\uB2C8\uB2E4.",
             "already_configured": "\uC774 \uC9C0\uC5ED\uC740 \uC774\uBBF8 \uC124\uC815\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4."
         },
@@ -20,6 +21,7 @@
             }
         },
         "error": {
+            "invalid_area": "공개 행정구역명 또는 지원하는 공개 장소명을 입력하세요.",
             "invalid_location_entity": "Locality 속성이 있는 위치 센서를 선택하세요."
         }
     },

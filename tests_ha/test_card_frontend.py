@@ -110,8 +110,8 @@ async def _lookup(client, entity_id, msg_id):
 
 async def test_card_entities_use_registry_identity_for_fixed_and_current_location(hass, hass_ws_client):
     fixed = await _setup_entry(hass, "검증동")
-    hass.states.async_set("sensor.synthetic_location", "검증시 검증2동", {
-        "Locality": "검증시", "Sub Locality": "검증2동",
+    hass.states.async_set("sensor.synthetic_location", "서울특별시 중구 명동", {
+        "Locality": "서울특별시 중구", "Sub Locality": "명동",
     })
     current = await _setup_entry(hass, "날씨", location_entity="sensor.synthetic_location")
     registry = er.async_get(hass)

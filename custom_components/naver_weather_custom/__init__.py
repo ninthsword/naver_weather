@@ -10,14 +10,19 @@ from homeassistant.components.websocket_api.connection import ActiveConnection
 from homeassistant.components.websocket_api.decorators import websocket_command
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .api_nweather import NWeatherAPI as API
-from .const import DOMAIN, PLATFORMS, SW_VERSION, WEATHER_INFO
+from .const import CONF_AREA, DEFAULT_AREA, DOMAIN, PLATFORMS, SW_VERSION, WEATHER_INFO
 from .coordinator import NWeatherDataUpdateCoordinator
+from .query_area import AreaCatalog
 
 _LOGGER = logging.getLogger(__name__)
 _CARD_PATH = f"/{DOMAIN}/frontend"
+# Store the original title's field, rather than copying the original title.
+_CATALOG_TITLE_SOURCE = "catalog_title_source"
+_FALLBACK_TITLE = "네이버 날씨"
 
 
 @websocket_command(
@@ -78,10 +83,79 @@ async def async_setup(hass: HomeAssistant, config: dict):
     return True
 
 
+def _update_device_metadata(
+    registry: "dr.DeviceRegistry", device_id: str, configuration_url: str | None, name: str | None,
+) -> None:
+    """Hide the replaced metadata from the core event bus's synchronous debug log."""
+    logger = logging.getLogger("homeassistant.core")
+    prefix = f"<Event {dr.EVENT_DEVICE_REGISTRY_UPDATED}[L]: action=update, device_id={device_id}, changes="
+
+    def redact_previous_values(record: logging.LogRecord) -> bool:
+        if (
+            record.levelno == logging.DEBUG
+            and record.msg == "Bus:Handling %s"
+            and isinstance(record.args, tuple)
+            and len(record.args) == 1
+            and isinstance(record.args[0], str)
+            and record.args[0].startswith(prefix)
+        ):
+            record.args = (f"{prefix}이전 값 생략>",)
+        return True
+
+    logger.addFilter(redact_previous_values)
+    try:
+        registry.async_update_device(device_id, configuration_url=configuration_url, name=name)
+    finally:
+        logger.removeFilter(redact_previous_values)
+
+
+def _sync_fixed_metadata(hass: HomeAssistant, entry: ConfigEntry, api: API, catalog: AreaCatalog) -> None:
+    """Keep fixed display metadata safe without replacing stable registry identities."""
+    title = entry.title
+    data = dict(entry.data)
+    source = data.get(_CATALOG_TITLE_SOURCE)
+    if source in ("data", "options"):
+        if title != _FALLBACK_TITLE:
+            data.pop(_CATALOG_TITLE_SOURCE)
+        elif catalog.available:
+            original = (entry.options if source == "options" else data).get(CONF_AREA)
+            title = api.fixed_area or _FALLBACK_TITLE
+            if isinstance(original, str) and catalog.fixed(original, exact=True) is not None:
+                title = original
+            data.pop(_CATALOG_TITLE_SOURCE)
+    elif catalog.fixed(title, exact=True) is None:
+        for source, values in (("data", entry.data), ("options", entry.options)):
+            if title == values.get(CONF_AREA):
+                # HA includes the integration-generated title in setup warnings.
+                title = api.fixed_area or _FALLBACK_TITLE
+                if not catalog.available:
+                    data[_CATALOG_TITLE_SOURCE] = source
+                    title = _FALLBACK_TITLE
+                break
+    if title != entry.title or data != entry.data:
+        hass.config_entries.async_update_entry(entry, title=title, data=data)
+
+    registry = dr.async_get(hass)
+    identity = (DOMAIN, api.entity_key)
+    configuration_url = api.configuration_url
+    generated_names = (f"{api.brand_name} {api.entity_key}", f"{api.brand_name} {DEFAULT_AREA}")
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        if identity not in device.identifiers:
+            continue
+        name = api.device_name if device.name in generated_names else device.name
+        if device.configuration_url != configuration_url or device.name != name:
+            _update_device_metadata(registry, device.id, configuration_url, name)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up naver_weather from a config entry."""
     hass.data.setdefault(DOMAIN, {"api": {}, "coordinators": {}})
     api = API(hass, entry, len(hass.data[DOMAIN]["api"]) + 1)
+    catalog = await api.async_prepare_areas()
+    if api.location_entity is None:
+        _sync_fixed_metadata(hass, entry, api, catalog)
+        if not catalog.available:
+            api.on_catalog_recovered = lambda recovered: _sync_fixed_metadata(hass, entry, api, recovered)
     hass.data[DOMAIN]["api"][entry.entry_id] = api
     coordinator = NWeatherDataUpdateCoordinator(hass, api, entry)
     hass.data[DOMAIN]["coordinators"][entry.entry_id] = coordinator
