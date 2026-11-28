@@ -40,6 +40,14 @@ const STYLE = `
     text-align: center;
     overflow-wrap: anywhere;
   }
+  .retained-refresh {
+    display: block;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--secondary-text-color);
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
   .location-buttons, .chip-row, .dots {
     display: flex;
     justify-content: center;
@@ -70,6 +78,61 @@ const STYLE = `
   .dot { display: grid; place-items: center; width: 22px; height: 22px; }
   .dot-mark { width: 7px; height: 7px; border-radius: 50%; background: var(--secondary-text-color); opacity: .5; }
   .active-dot { background: var(--primary-color); opacity: 1; }
+  .hourly-basis-footer:not([hidden]) { display: flex; justify-content: flex-end; }
+  .hourly-basis-trigger, .hourly-basis-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 4px;
+  }
+  .hourly-basis-trigger { gap: 4px; padding: 0 4px; font-size: 11px; }
+  .hourly-basis-close { font-size: 16px; }
+  .hourly-basis-trigger:focus-visible, .hourly-basis-close:focus-visible {
+    outline: 2px solid var(--primary-color, currentColor);
+  }
+  .hourly-basis-popup {
+    position: fixed;
+    inset: auto 8px 8px auto;
+    box-sizing: border-box;
+    width: min(280px, calc(100vw - 16px));
+    max-height: calc(100vh - 16px);
+    margin: 0;
+    padding: 6px 10px 8px;
+    overflow: auto;
+    border: 1px solid var(--divider-color, #888);
+    border-radius: 8px;
+    background: var(--ha-card-background, var(--card-background-color, Canvas));
+    color: var(--primary-text-color, CanvasText);
+    box-shadow: 0 3px 14px rgba(0, 0, 0, .25);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  .hourly-basis-popup:popover-open { display: block; }
+  .hourly-basis-popup[open] { inset: 0; margin: auto; }
+  @supports (position-area: top span-left) {
+    .hourly-basis-popup:popover-open {
+      position-area: top span-left;
+      justify-self: end;
+      inset: auto;
+      margin-block-end: 6px;
+      position-try-fallbacks: flip-block, flip-inline, --hourly-basis-viewport;
+    }
+    @position-try --hourly-basis-viewport {
+      position-area: none;
+      justify-self: auto;
+      inset: auto 8px 8px auto;
+      margin: 0;
+    }
+  }
+  .hourly-basis-heading { display: flex; align-items: center; gap: 6px; }
+  .hourly-basis-heading h2 { font-size: 12px; margin: 0; }
+  .hourly-basis-heading small { font-size: 10px; margin-inline-start: auto; }
+  .hourly-basis-popup dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; margin: 4px 0; }
+  .hourly-basis-popup dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
+  .hourly-basis-popup small, .hourly-basis-popup p { color: var(--secondary-text-color, inherit); }
+  .hourly-basis-popup p { margin: 2px 0; }
   .current-grid {
     display: grid;
     grid-template-columns: 25% 25% 50%;
@@ -175,10 +238,95 @@ function dots(count, active, label, choose) {
   return row;
 }
 
+function hourlyBasis() {
+  const footer = element("div", "hourly-basis-footer");
+  footer.hidden = true;
+  const title = element("h2", "", "시간별 예보 기준");
+  title.id = "hourly-basis-title";
+  const trigger = element("button", "button hourly-basis-trigger");
+  const info = element("span", "", "ⓘ");
+  info.setAttribute("aria-hidden", "true");
+  trigger.append(info, title.textContent);
+  trigger.setAttribute("aria-haspopup", "dialog");
+  const panel = element("dialog", "hourly-basis-popup");
+  panel.setAttribute("aria-labelledby", title.id);
+  const close = element("button", "button hourly-basis-close", "×");
+  close.setAttribute("aria-label", "시간별 예보 기준 닫기");
+  close.autofocus = true;
+  const heading = element("div", "hourly-basis-heading");
+  heading.append(title, element("small", "", "한국시간"), close);
+  const readings = element("dl");
+  const fields = [
+    ["ha_updated_at", "HA 갱신 시각"],
+    ["naver_updated_at", "네이버 검색 예보 갱신"],
+  ].map(([key, label]) => {
+    const reading = element("dd");
+    readings.append(element("dt", "", label), reading);
+    return { key, reading };
+  });
+  panel.append(
+    heading,
+    readings,
+    element("p", "", "19시 예시 · 날씨·강수량·강수확률은 직전 1시간(18:01~19:00)"),
+    element("p", "", "기온·바람·습도는 정시(19:00)"),
+  );
+  footer.append(trigger, panel);
+
+  const supportsPopover = "popoverTargetElement" in trigger && typeof panel.hidePopover === "function";
+  if (supportsPopover) {
+    panel.popover = "auto";
+    trigger.popoverTargetElement = panel;
+  } else {
+    trigger.addEventListener("click", () => panel.showModal());
+  }
+  const dismiss = () => {
+    if (supportsPopover && panel.isConnected && panel.matches(":popover-open")) panel.hidePopover();
+    if (panel.open) panel.close();
+  };
+  const dismissAndFocus = () => {
+    dismiss();
+    trigger.focus({ preventScroll: true });
+  };
+  close.addEventListener("click", dismissAndFocus);
+  panel.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismissAndFocus();
+  });
+
+  return {
+    footer,
+    update(rows) {
+      if (!rows) {
+        dismiss();
+        footer.hidden = true;
+        return;
+      }
+      footer.hidden = false;
+      const times = rows[0]?.naver_hourly_times;
+      for (const { key, reading } of fields) {
+        const value = times?.[key];
+        const formatted = model.formatHourlyUpdate(value);
+        if (formatted) {
+          if (reading.firstElementChild?.dateTime === value) continue;
+          const time = element("time", "", formatted);
+          time.dateTime = value;
+          reading.replaceChildren(time);
+        } else if (reading.textContent !== "확인되지 않음") {
+          reading.textContent = "확인되지 않음";
+        }
+      }
+    },
+  };
+}
+
 class NaverWeatherCard extends HTMLElement {
   #hass;
   #config;
   #body;
+  #content;
+  #hourlyBasis;
   #connection;
   #entityId;
   // One entry per configured location, filled in the background, so a switch renders at once.
@@ -197,6 +345,9 @@ class NaverWeatherCard extends HTMLElement {
     const style = element("style", "", STYLE);
     const card = element("ha-card");
     this.#body = element("div", "body");
+    this.#content = element("div");
+    this.#hourlyBasis = hourlyBasis();
+    this.#body.append(this.#content, this.#hourlyBasis.footer);
     card.append(this.#body);
     root.append(style, card);
 
@@ -245,7 +396,8 @@ class NaverWeatherCard extends HTMLElement {
     cancelAnimationFrame(this.#renderFrame);
     this.#renderFrame = 0;
     this.#renderInputs = [];
-    this.#body.replaceChildren();
+    this.#hourlyBasis.update();
+    this.#content.replaceChildren();
   }
 
   #listenToConnection(connection) {
@@ -800,6 +952,15 @@ class NaverWeatherCard extends HTMLElement {
     }
     const location = element("div", "location-row");
     location.append(element("div", "location-label", label));
+    if (current === "ready") {
+      const updatedAt = this.#weather?.attributes.retained_weather_updated_at;
+      const retained = model.retainedRefreshText(updatedAt, now, zone);
+      if (retained) {
+        const time = element("time", "retained-refresh", retained);
+        time.dateTime = updatedAt;
+        location.append(time);
+      }
+    }
     if (swipe) location.append(dots(entities.length, selected, "지역", (index) => this.#slideLocation(index)));
     const section = showCurrent ? element("section", "section current-section") : location;
     if (swipe) {
@@ -815,12 +976,16 @@ class NaverWeatherCard extends HTMLElement {
     const slide = element("div", "slide-content");
     slide.append(section);
     const forecastStates = [];
+    let hourlyRows;
     for (const [type, forecast] of Object.entries(entry.forecasts)) {
-      forecastStates.push(model.forecastState({ ...forecast, current }));
+      const state = model.forecastState({ ...forecast, current });
+      forecastStates.push(state);
+      if (type === "hourly" && state === "rows") hourlyRows = forecast.rows;
       slide.append(this.#forecastSection(type, forecast, current, now, zone, workdays));
     }
     content.append(slide);
-    this.#body.replaceChildren(content);
+    this.#content.replaceChildren(content);
+    this.#hourlyBasis.update(hourlyRows);
     this.#holdHeight(showCurrent ? [current, ...forecastStates] : forecastStates);
   }
 

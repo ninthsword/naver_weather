@@ -128,16 +128,33 @@ import asyncio
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, quote_plus, urlsplit
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from custom_components.naver_weather_custom.const import (
-    DOMAIN, NDUST, NOW_TEMP, RAIN_PERCENT, UDUST, WEATHER_INFO, WIND_DIR,
+    BSE_URL, DOMAIN, NDUST, NOW_TEMP, RAIN_PERCENT, UDUST, WEATHER_INFO, WIND_DIR,
 )
 from custom_components.naver_weather_custom.coordinator import NWeatherDataUpdateCoordinator
 from custom_components.naver_weather_custom.sensor import NWeatherSensor
+
+
+AREA = "서울특별시 중구 명동"
+
+
+def search_url(query):
+    return BSE_URL.format(quote_plus(query))
+
+
+def search_value(url):
+    parts = urlsplit(url)
+    assert (parts.scheme, parts.netloc, parts.path) == ("https", "search.naver.com", "/search.naver")
+    assert not parts.fragment
+    query = parse_qs(parts.query)
+    assert set(query) == {"query"} and len(query["query"]) == 1, query
+    return query["query"][0]
 
 
 def air_markup(fine=None, ultrafine=None):
@@ -160,7 +177,7 @@ def weather_markup(probabilities=(), temperature="-2.5", direction="북서"):
 
 
 async def update_from_markup(client, weather, air):
-    responses = [Mock(), Mock()]
+    responses = [Mock(status=200), Mock(status=200)]
     for response, markup in zip(responses, (weather, air)):
         response.text = AsyncMock(return_value=markup)
     session = Mock(get=AsyncMock(side_effect=responses))
@@ -168,15 +185,16 @@ async def update_from_markup(client, weather, air):
         await client.update()
     assert session.get.await_count == 2
     for response in responses:
-        response.raise_for_status.assert_called_once_with()
-    assert all("ssl" not in call.kwargs for call in session.get.await_args_list)
+        response.release.assert_called_once_with()
+    assert all("ssl" not in call.kwargs and call.kwargs["allow_redirects"] is False
+               for call in session.get.await_args_list)
 
 
 def make_entities(directory):
     hass = HomeAssistant(directory)
     entry = ConfigEntry(
         version=1, minor_version=1, domain=DOMAIN, title="Synthetic weather",
-        data={"area": "Synthetic"}, options={}, source="user",
+        data={"area": AREA}, options={}, source="user",
         unique_id="synthetic-weather", discovery_keys=MappingProxyType({}),
         subentries_data=None,
     )
@@ -199,7 +217,7 @@ def browser_client(directory):
     hass = HomeAssistant(directory)
     entry = ConfigEntry(
         version=1, minor_version=1, domain=DOMAIN, title="Synthetic weather",
-        data={"area": "Synthetic"}, options={"browser_url": SERVICE}, source="user",
+        data={"area": AREA}, options={"browser_url": SERVICE}, source="user",
         unique_id="synthetic-browser-weather", discovery_keys=MappingProxyType({}),
         subentries_data=None,
     )
@@ -234,13 +252,14 @@ class ParserDependencyTest(unittest.TestCase):
     def test_browser_service_fetches_weather_and_selected_air_page(self) -> None:
         self._run_update(BROWSER_SETUP + dedent("""
             async def check():
-                weather_url = api.BSE_URL.format("Synthetic 날씨")
-                local_air_url = "https://search.naver.com/search.naver?query=local-air"
+                weather_url = search_url(f"{AREA} 날씨")
+                local_air_url = search_url("중구 명동 미세먼지")
+                href = local_air_url + "&tracking=synthetic-detail"
                 weather = browser_reply(
                     weather_markup()
                     + '<div class="report_card_wrap"><ul class="today_chart_list">'
                     '<li class="item_today"><strong class="title">미세먼지</strong>'
-                    f'<a href="{local_air_url}">대기질</a></li></ul></div>'
+                    f'<a href="{escape(href)}">대기질</a></li></ul></div>'
                 )
                 air = browser_reply(air_markup("12", "6"))
                 session = Mock(get=AsyncMock(side_effect=[weather, air]))
@@ -254,7 +273,11 @@ class ParserDependencyTest(unittest.TestCase):
                     assert [call.kwargs["params"] for call in calls] == [
                         {"url": weather_url}, {"url": local_air_url},
                     ]
+                    assert [search_value(call.kwargs["params"]["url"]) for call in calls] == [
+                        f"{AREA} 날씨", "중구 명동 미세먼지",
+                    ]
                     assert all(call.kwargs["timeout"].total == 60 for call in calls)
+                    assert all(call.kwargs["allow_redirects"] is False for call in calls)
                     assert all("ssl" not in call.kwargs for call in calls)
                     for response in (weather, air):
                         response.raise_for_status.assert_not_called()
@@ -268,16 +291,16 @@ class ParserDependencyTest(unittest.TestCase):
     def test_browser_service_failure_falls_back_only_for_that_page(self) -> None:
         self._run_update(BROWSER_SETUP + dedent("""
             async def check():
-                weather_url = api.BSE_URL.format("Synthetic 날씨")
-                air_url = weather_url.replace("날씨", "미세먼지")
+                weather_url = search_url(f"{AREA} 날씨")
+                air_url = search_url(f"{AREA} 미세먼지")
                 for failed_page in (0, 1):
-                    for failure_kind in ("client", "timeout", "status"):
+                    for failure_kind in ("client", "timeout", "status", "redirect"):
                         weather = browser_reply(weather_markup())
                         air = browser_reply(air_markup("12", "6"))
                         failure = (
                             api.ClientError("private-area") if failure_kind == "client"
                             else TimeoutError("private-area") if failure_kind == "timeout"
-                            else browser_reply("private-area", status=502)
+                            else browser_reply("private-area", status=302 if failure_kind == "redirect" else 502)
                         )
                         replies = [failure, weather, air] if failed_page == 0 else [weather, failure, air]
                         session = Mock(get=AsyncMock(side_effect=replies))
@@ -291,12 +314,13 @@ class ParserDependencyTest(unittest.TestCase):
                                 if failed_page == 0 else [SERVICE + "/render", SERVICE + "/render", air_url]
                             )
                             assert [call.args[0] for call in calls] == expected, calls
+                            assert all(call.kwargs["allow_redirects"] is False for call in calls)
                             direct_index = 1 if failed_page == 0 else 2
                             direct = calls[direct_index]
                             assert "ssl" not in direct.kwargs
                             assert direct.kwargs["timeout"].total == 30
                             assert "headers" in direct.kwargs and "params" not in direct.kwargs
-                            (weather if failed_page == 0 else air).raise_for_status.assert_called_once_with()
+                            (weather if failed_page == 0 else air).release.assert_called_once_with()
                             for index, call in enumerate(calls):
                                 if index != direct_index:
                                     assert call.kwargs["timeout"].total == 60
@@ -318,8 +342,7 @@ class ParserDependencyTest(unittest.TestCase):
                     with patch.object(api, "async_get_clientsession", return_value=session):
                         await client.update()
                     previous = (client.result, client.forecast, client.forecast_hour, client.weathertype)
-                    direct = browser_reply("")
-                    direct.raise_for_status.side_effect = api.ClientError("direct request failed")
+                    direct = browser_reply("", status=403)
                     session.get = AsyncMock(side_effect=[
                         browser_reply(weather_markup(temperature="99")),
                         browser_reply("unavailable", status=502), direct,
@@ -327,7 +350,7 @@ class ParserDependencyTest(unittest.TestCase):
                     with patch.object(api, "async_get_clientsession", return_value=session):
                         try:
                             await client.update()
-                        except api.ClientError:
+                        except api.UpdateFailed:
                             pass
                         else:
                             raise AssertionError("A failed direct fallback must fail the refresh")
@@ -337,6 +360,81 @@ class ParserDependencyTest(unittest.TestCase):
                     assert client.forecast_hour is previous[2]
                     assert client.weathertype == previous[3]
                     assert float(client.result[NOW_TEMP[0]]) == -2.5
+            asyncio.run(check())
+        """))
+
+    def test_unusable_legacy_renderer_origin_and_direct_redirect_fail_closed(self) -> None:
+        self._run_update(BROWSER_SETUP + dedent("""
+            async def check():
+                with TemporaryDirectory() as directory:
+                    client = browser_client(directory)
+                    client.entry = Mock(data={"area": AREA}, options={
+                        "browser_url": "https://browser.invalid/unapproved-path?query=synthetic-detail",
+                    })
+                    response = browser_reply("synthetic-detail", status=302)
+                    response.headers = {"Location": "https://redirect.invalid/?query=synthetic-detail"}
+                    session = Mock(get=AsyncMock(return_value=response))
+                    with patch.object(api, "async_get_clientsession", return_value=session):
+                        try:
+                            await client.update()
+                        except api.UpdateFailed as error:
+                            assert "synthetic-detail" not in str(error)
+                            assert error.__suppress_context__
+                        else:
+                            raise AssertionError("An unusable redirect must fail the refresh")
+                    assert session.get.await_count == 1
+                    request = session.get.await_args
+                    assert search_value(request.args[0]) == f"{AREA} 날씨"
+                    assert "params" not in request.kwargs
+                    assert request.kwargs["allow_redirects"] is False
+                    response.text.assert_not_awaited()
+                    response.release.assert_called_once_with()
+            asyncio.run(check())
+        """))
+
+    def test_malformed_legacy_renderer_host_uses_only_direct_requests(self) -> None:
+        self._run_update(BROWSER_SETUP + dedent("""
+            async def check():
+                for origin in ("https://bad_host.invalid", "https://browser.invalid:",
+                               "https://[2001:db8::1]extra"):
+                    with TemporaryDirectory() as directory:
+                        client = browser_client(directory)
+                        client.entry = Mock(data={"area": AREA}, options={"browser_url": origin})
+                        responses = [browser_reply(weather_markup()), browser_reply(air_markup("12", "6"))]
+                        session = Mock(get=AsyncMock(side_effect=responses))
+                        with patch.object(api, "async_get_clientsession", return_value=session):
+                            await client.update()
+                        calls = session.get.await_args_list
+                        assert [search_value(call.args[0]) for call in calls] == [
+                            f"{AREA} 날씨", f"{AREA} 미세먼지",
+                        ]
+                        assert all("params" not in call.kwargs and call.kwargs["allow_redirects"] is False
+                                   for call in calls)
+                        assert float(client.result[NDUST[0]]) == 12
+            asyncio.run(check())
+        """))
+
+    def test_idna_legacy_renderer_hostname_uses_transport_target(self) -> None:
+        self._run_update(BROWSER_SETUP + dedent("""
+            async def check():
+                cases = (
+                    ("https://fa\u00df.invalid:8443/", "https://xn--fa-hia.invalid:8443/render"),
+                    ("https://\u03c2.invalid", "https://xn--3xa.invalid/render"),
+                )
+                for origin, target in cases:
+                    with TemporaryDirectory() as directory:
+                        client = browser_client(directory)
+                        client.entry = Mock(data={"area": AREA}, options={"browser_url": origin})
+                        responses = [browser_reply(weather_markup()), browser_reply(air_markup("12", "6"))]
+                        session = Mock(get=AsyncMock(side_effect=responses))
+                        with patch.object(api, "async_get_clientsession", return_value=session):
+                            await client.update()
+                        calls = session.get.await_args_list
+                        assert [call.args for call in calls] == [(target,), (target,)]
+                        assert [search_value(call.kwargs["params"]["url"]) for call in calls] == [
+                            f"{AREA} 날씨", f"{AREA} 미세먼지",
+                        ]
+                        assert all(call.kwargs["allow_redirects"] is False for call in calls)
             asyncio.run(check())
         """))
 
@@ -405,19 +503,26 @@ class ParserDependencyTest(unittest.TestCase):
                 )
 
             async def air_url(client, markup):
-                responses = [Mock(), Mock()]
+                responses = [Mock(status=200), Mock(status=200)]
                 responses[0].text = AsyncMock(return_value=weather_markup() + markup)
                 responses[1].text = AsyncMock(return_value="")
                 session = Mock(get=AsyncMock(side_effect=responses))
                 with patch.object(api, "async_get_clientsession", return_value=session):
                     await client.update()
-                return session.get.await_args_list[1].args[0]
+                call = session.get.await_args_list[1]
+                assert call.kwargs["allow_redirects"] is False
+                return call.args[0]
 
             async def check():
-                local = "https://search.naver.com/search.naver?where=nexearch&query=local"
-                default = api.BSE_URL.format("Synthetic 미세먼지")
+                suffix = "중구 명동 미세먼지"
+                local = search_url(suffix)
+                default = search_url(f"{AREA} 미세먼지")
                 cases = [
-                    (card("미세먼지", "?where=nexearch&query=local"), local),
+                    (card("미세먼지", "?where=nexearch&query=" + quote_plus(suffix)), local),
+                    (card("미세먼지", local + "&query=ignored"), default),
+                    (card("미세먼지", search_url("충장동 미세먼지")), default),
+                    (card("미세먼지", search_url("중구 명동 492호 미세먼지")), default),
+                    (card("미세먼지", local.replace("/search.naver", "/other")), default),
                     (card("미세먼지", local), local),
                     ("", default),
                     (card("초미세먼지", local), default),
@@ -439,6 +544,7 @@ class ParserDependencyTest(unittest.TestCase):
                         actual = await air_url(client, markup)
                         assert actual == expected, (markup, actual)
                         URL(actual)
+                        search_value(actual)
             asyncio.run(check())
         """)
 

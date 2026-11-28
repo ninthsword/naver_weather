@@ -1,6 +1,4 @@
 """Config flow for naver_weather."""
-from urllib.parse import urlsplit
-
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
 from homeassistant import config_entries
@@ -8,21 +6,14 @@ from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.core import callback
 from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
-from .api_nweather import location_part
 from .const import (
     CONF_AREA,
     CONF_BROWSER_URL,
     CONF_LOCATION_ENTITY,
     CONF_TODAY,
-    DEFAULT_AREA,
     DOMAIN,
 )
-
-
-def canonical_area(area: str | None) -> str:
-    """Return a stable comparison key without changing stored area text."""
-    normalized = " ".join((area or "").split()).casefold()
-    return normalized or DEFAULT_AREA.casefold()
+from .query_area import AreaCatalog, browser_origin, public_areas
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -41,7 +32,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self.hass.states.get(location_entity)
                     if isinstance(location_entity, str) else None
                 )
-                if state is None or location_part(state.attributes.get("Locality")) is None:
+                catalog = await self.hass.async_add_executor_job(public_areas)
+                if state is None or catalog.sensor(state.attributes.get("Locality"), None) is None:
                     errors[CONF_LOCATION_ENTITY] = "invalid_location_entity"
                 else:
                     await self.async_set_unique_id(f"location:{location_entity}")
@@ -51,18 +43,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_TODAY: user_input.get(CONF_TODAY, False),
                     })
             else:
-                area = user_input.get(CONF_AREA, DEFAULT_AREA)
-                if area and not isinstance(area, str):
-                    raise TypeError("Area must be text")
-                if not area or not area.strip():
-                    area = DEFAULT_AREA
-                user_input[CONF_AREA] = area
-                normalized_area = canonical_area(area)
-                await self.async_set_unique_id(normalized_area)
-                if self._area_is_configured(normalized_area):
-                    return self.async_abort(reason="already_configured")
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(title=area, data=user_input)
+                result = await self._async_add_fixed_entry(user_input)
+                if result is not None:
+                    return result
+                errors[CONF_AREA] = "invalid_area"
 
         return self.async_show_form(
             step_id="user",
@@ -80,30 +64,30 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_import(self, user_input: dict[str, str | bool] | None = None) -> ConfigFlowResult:
         """Handle configuration by yaml file."""
-        if user_input is None:
-            raise TypeError("Import data is required")
-        area = user_input[CONF_AREA]
-        if area and not isinstance(area, str):
-            raise TypeError("Area must be text")
-        if not area or not area.strip():
-            area = DEFAULT_AREA
-            user_input[CONF_AREA] = area
-        normalized_area = canonical_area(area)
-        await self.async_set_unique_id(normalized_area)
-        if self._area_is_configured(normalized_area):
+        result = await self._async_add_fixed_entry(user_input) if user_input is not None else None
+        return result if result is not None else self.async_abort(reason="invalid_area")
+
+    async def _async_add_fixed_entry(self, user_input: dict[str, str | bool]) -> ConfigFlowResult | None:
+        """Store only a verified label for a new UI or imported entry."""
+        catalog = await self.hass.async_add_executor_job(public_areas)
+        area = catalog.fixed(user_input.get(CONF_AREA))
+        if area is None:
+            return None
+        await self.async_set_unique_id(area.casefold())
+        if self._area_is_configured(area, catalog):
             return self.async_abort(reason="already_configured")
         self._abort_if_unique_id_configured()
-        return self.async_create_entry(title=area, data=user_input)
+        return self.async_create_entry(title=area, data={**user_input, CONF_AREA: area})
 
-    def _area_is_configured(self, normalized_area: str) -> bool:
+    def _area_is_configured(self, area: str, catalog: AreaCatalog) -> bool:
         """Return whether a canonical area matches a new or legacy entry."""
         for entry in self._async_current_entries():
             if CONF_LOCATION_ENTITY in entry.data or CONF_LOCATION_ENTITY in entry.options:
                 continue
             entry_area = entry.options.get(
-                CONF_AREA, entry.data.get(CONF_AREA, DEFAULT_AREA)
+                CONF_AREA, entry.data.get(CONF_AREA)
             )
-            if canonical_area(entry_area) == normalized_area:
+            if catalog.fixed(entry_area) == area:
                 return True
         return False
 
@@ -131,28 +115,14 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 key: value for key, value in self._entry.options.items() if key != CONF_BROWSER_URL
             }
             submitted = dict(user_input)
-            browser_url = str(submitted.pop(CONF_BROWSER_URL, "")).strip()
+            browser_url = submitted.pop(CONF_BROWSER_URL, "")
             options.update(submitted)
-            if browser_url:
-                try:
-                    parts = urlsplit(browser_url)
-                    _ = parts.port
-                    valid = (
-                        parts.scheme in {"http", "https"}
-                        and parts.hostname is not None
-                        and parts.username is None
-                        and parts.password is None
-                        and parts.path in {"", "/"}
-                        and "?" not in browser_url
-                        and "#" not in browser_url
-                        and not any(char.isspace() or ord(char) < 32 for char in browser_url)
-                    )
-                except ValueError:
-                    valid = False
-                if not valid:
+            if not isinstance(browser_url, str) or browser_url.strip():
+                origin = browser_origin(browser_url)
+                if origin is None:
                     errors[CONF_BROWSER_URL] = "invalid_browser_url"
                 else:
-                    options[CONF_BROWSER_URL] = browser_url.rstrip("/")
+                    options[CONF_BROWSER_URL] = origin
             if not errors:
                 return self.async_create_entry(title="", data=options)
 

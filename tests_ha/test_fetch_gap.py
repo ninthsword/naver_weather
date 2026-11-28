@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.helpers import update_coordinator as ha_coordinator
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.naver_weather_custom import coordinator as coordinator_module
@@ -47,6 +49,86 @@ def _entry(hass, area):
 def _coordinator(hass, area):
     entry = _entry(hass, area)
     return NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+
+
+@pytest.fixture
+def refresh_deadlines(hass, clock, monkeypatch):
+    """Capture Home Assistant's poll deadlines on the synthetic clock."""
+    deadlines: list[float] = []
+    original_call_at = hass.loop.call_at
+
+    def call_at(when, callback, *args, **kwargs):
+        if (
+            isinstance(getattr(callback, "__self__", None), NWeatherDataUpdateCoordinator)
+            and callback.__name__ == "__wrap_handle_refresh_interval"
+        ):
+            deadlines.append(when)
+            return asyncio.TimerHandle(when, callback, args, hass.loop, **kwargs)
+        return original_call_at(when, callback, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ha_coordinator, "randint", lambda low, high: low)
+        patch.setattr(hass.loop, "time", lambda: clock.now)
+        patch.setattr(hass.loop, "call_at", call_at)
+        yield deadlines
+
+
+@pytest.mark.parametrize(
+    ("start", "duration"),
+    [(100.95, 0.0), (100.49, 75.5), (100.99, 610.0)],
+    ids=["immediate", "normal", "overrun"],
+)
+async def test_successful_refresh_schedules_from_fetch_start(
+    hass, clock, monkeypatch, refresh_deadlines, start, duration
+):
+    coordinator = _coordinator(hass, "검증동")
+    clock.now = start
+
+    async def update(api):
+        clock.now += duration
+        api.result = {}
+
+    monkeypatch.setattr(NWeatherAPI, "update", update)
+    await coordinator.async_refresh()
+    coordinator.async_add_listener(lambda: None)()
+
+    assert coordinator.last_update_success
+    [deadline] = refresh_deadlines
+    earliest = max(start + 600, clock.now)
+    assert deadline > clock.now
+    assert deadline >= earliest
+    assert deadline <= earliest + 1.5, "refresh deadline still includes the fetch duration"
+
+
+async def test_failed_refresh_restores_ordinary_poll_delay(hass, clock, monkeypatch, refresh_deadlines):
+    coordinator = _coordinator(hass, "검증동")
+    clock.now = 100.49
+    failure = UpdateFailed("synthetic refresh failure")
+
+    async def update(api):
+        clock.now += 75.5
+        api.result = {}
+
+    async def fail(_api):
+        clock.now += 4
+        raise failure
+
+    monkeypatch.setattr(NWeatherAPI, "update", update)
+    remove_listener = coordinator.async_add_listener(lambda: None)
+    try:
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        assert len(refresh_deadlines) == 2
+        clock.now = refresh_deadlines[-1]
+
+        monkeypatch.setattr(NWeatherAPI, "update", fail)
+        await coordinator.async_refresh()
+        assert coordinator.last_exception is failure
+        assert not coordinator.last_update_success
+        assert len(refresh_deadlines) == 3
+        assert refresh_deadlines[-1] == pytest.approx(int(clock.now) + 600.05, abs=1e-6)
+    finally:
+        remove_listener()
 
 
 async def test_first_refreshes_are_serial_and_later_refreshes_wait(hass, clock, monkeypatch):

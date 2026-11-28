@@ -2,19 +2,21 @@
 
 import logging
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from typing import TYPE_CHECKING, Literal, Protocol, overload
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from aiohttp import ClientError, ClientTimeout
 from bs4.element import Tag
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from .admin_area import location_coordinates, resolve_admin_area
 from .bs4_compat import BeautifulSoup
 from .const import (
     BRAND,
-    BSE_URL,
     CAI_GRADE,
     CO_GRADE,
     CONDITION,
@@ -23,6 +25,7 @@ from .const import (
     CONF_BROWSER_URL,
     CONF_LOCATION_ENTITY,
     CONF_TODAY,
+    DEFAULT_AREA,
     DEVICE_REG,
     DEVICE_UNREG,
     DEVICE_UPDATE,
@@ -57,6 +60,14 @@ from .const import (
     UV_GRADE,
     WIND_DIR,
     WIND_SPEED,
+    LocationMethod,
+)
+from .query_area import (
+    AreaCatalog,
+    browser_origin,
+    public_areas,
+    search_query,
+    search_url,
 )
 
 if TYPE_CHECKING:
@@ -513,20 +524,6 @@ def filter_daily_forecast_rows(
     ]
 
 
-def location_part(value: object) -> str | None:
-    """Normalize a location attribute without allowing search-query delimiters."""
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if not value or value.casefold() == "n/a":
-        return None
-    value = "".join(
-        char for char in value
-        if char.isalpha() or char.isdigit() or char.isspace() or char in "-·."
-    )
-    return " ".join(value.split()) or None
-
-
 def re2num(val):
     if val is None:
         return None
@@ -614,8 +611,39 @@ def re2keyWD(val):
     else:
         return None
 
-def eLog(val):
-    _LOGGER.error(f"[{BRAND}] error : {val}")
+class EmptyWeatherResponse(UpdateFailed):
+    """A successful response did not contain usable weather."""
+
+
+def has_usable_weather(
+    temperature: object,
+    description: object,
+    weather_type: str | None,
+    daily: Sequence[object],
+    hourly: Sequence[object],
+) -> bool:
+    """Distinguish actual weather from a blank or time-only payload."""
+    if weather_type or (isinstance(description, str) and description.strip()):
+        return True
+    if isinstance(temperature, (int, float, str)) and not isinstance(temperature, bool):
+        try:
+            if isfinite(float(temperature)):
+                return True
+        except (OverflowError, ValueError):
+            pass
+    return any(
+        isinstance(row, Mapping) and any(
+            row.get(key) is not None
+            for key in (
+                "temperature", "templow", "native_temperature", "condition",
+                "precipitation_probability", "native_precipitation", "humidity",
+                "wind_bearing", "wind_speed", "native_wind_speed",
+            )
+        )
+        for forecast in (daily, hourly)
+        for row in forecast
+    )
+
 
 class NWeatherAPI:
     """NWeather API."""
@@ -627,6 +655,8 @@ class NWeatherAPI:
         self.count = count
         self.result = {}
         self.result_area: str | None = None
+        self._catalog: AreaCatalog | None = None
+        self.on_catalog_recovered: Callable[[AreaCatalog], None] | None = None
         self._last_location_area: str | None = None
         self.weather_entity: NWeatherMain | None = None
         self.forecast = []
@@ -638,32 +668,90 @@ class NWeatherAPI:
         self.brand_name = BRAND
         self.unique = {}
 
-        _LOGGER.debug(f"[{BRAND}] Initialize -> {self.area}")
-
     @property
     def logger(self):
         """Return the integration logger for the update coordinator."""
         return _LOGGER
 
     @property
-    def area(self):
-        """Return area."""
+    def configured_area(self) -> object:
+        """Get the raw legacy value for identity and local validation."""
+        return self.entry.options.get(CONF_AREA, self.entry.data.get(CONF_AREA, DEFAULT_AREA))
+
+    async def async_prepare_areas(self) -> AreaCatalog:
+        """Read the bundled names outside Home Assistant's event loop."""
+        catalog = self._catalog
+        if catalog is None or not catalog.available:
+            catalog = self._catalog = await self.hass.async_add_executor_job(public_areas)
+            if catalog.available and self.on_catalog_recovered is not None:
+                self.on_catalog_recovered(catalog)
+                self.on_catalog_recovered = None
+        return catalog
+
+    @property
+    def fixed_area(self) -> str | None:
+        """Return a verified fixed label for display and requests."""
+        return self._catalog.fixed(self.configured_area) if self._catalog is not None else None
+
+    @property
+    def configuration_url(self) -> str | None:
+        """Use a verified public query for a fixed device's external link."""
+        area = self.fixed_area if self.location_entity is None else None
+        return search_url(area) if area is not None else None
+
+    @property
+    def device_name(self) -> str:
+        """Generate a device name without exposing the legacy identifier."""
+        name = "현재 위치" if self.location_entity is not None else self.area or DEFAULT_AREA
+        return f"{self.brand_name} {name}"
+
+    @property
+    def area(self) -> str | None:
+        """Return a safe weather query, independent of the legacy identifier."""
         location_entity = self.location_entity
         if location_entity is not None:
             state = self.hass.states.get(location_entity)
-            locality = location_part(state.attributes.get("Locality")) if state else None
-            if locality is None:
-                return self._last_location_area
-            sub_locality = location_part(state.attributes.get("Sub Locality"))
-            self._last_location_area = (
-                f"{locality} {sub_locality} 날씨" if sub_locality else f"{locality} 날씨"
-            )
-            return self._last_location_area
-        data = self.entry.options.get(CONF_AREA, self.entry.data.get(CONF_AREA))
-        if data == "날씨":
-            return data
-        else:
-            return data + " 날씨"
+            selection = self._named_location_area(state.attributes if state else {})
+            return selection[0] if selection is not None else None
+        area = self.fixed_area
+        return search_query(area) if area is not None else None
+
+    def _named_location_area(
+        self, attributes: Mapping[str, object]
+    ) -> tuple[str, LocationMethod] | None:
+        catalog = self._catalog
+        if catalog is not None:
+            area = catalog.sensor(attributes.get("Locality"), attributes.get("Sub Locality"))
+            if area is not None:
+                self._last_location_area = area
+                return search_query(area), LocationMethod.SENSOR_ADDRESS
+            if self._last_location_area is not None:
+                remembered = catalog.weather_area(self._last_location_area, fixed=False)
+                if remembered is not None:
+                    return search_query(remembered), LocationMethod.REMEMBERED_ADDRESS
+        return None
+
+    async def async_select_area(self) -> tuple[str, LocationMethod, str | None] | None:
+        """Select an area and optional fresh address from one reading."""
+        catalog = await self.async_prepare_areas()
+        location_entity = self.location_entity
+        if location_entity is None:
+            area = self.area
+            return (area, LocationMethod.FIXED_AREA, None) if area is not None else None
+        state = self.hass.states.get(location_entity)
+        attributes = state.attributes if state else {}
+        named_area = self._named_location_area(attributes)
+        coordinates = location_coordinates(attributes.get("Location"))
+        if coordinates is not None:
+            region = await self.hass.async_add_executor_job(resolve_admin_area, *coordinates)
+            region = catalog.weather_area(region, fixed=False) if region is not None else None
+            if region is not None:
+                area = search_query(region)
+                alternate = None
+                if named_area and named_area[1] == LocationMethod.SENSOR_ADDRESS and named_area[0] != area:
+                    alternate = named_area[0]
+                return area, LocationMethod.COORDINATE_BOUNDARY, alternate
+        return (*named_area, None) if named_area is not None else None
 
     @property
     def location_entity(self) -> str | None:
@@ -673,11 +761,14 @@ class NWeatherAPI:
         )
 
     @property
-    def entity_key(self):
-        """Keep location-entry identities independent of the current area."""
+    def entity_key(self) -> str:
+        """Keep both moving and legacy fixed entity identifiers stable."""
         if self.location_entity is not None:
             return "location_" + self.entry.entry_id
-        return self.area
+        raw = self.configured_area
+        if not isinstance(raw, str) or raw == DEFAULT_AREA:
+            return DEFAULT_AREA
+        return f"{raw} 날씨"
 
     def set_data(self, name, value):
         """Set entry data."""
@@ -701,7 +792,7 @@ class NWeatherAPI:
     @property
     def browser_url(self) -> str:
         """Read the current optional service address without requiring a reload."""
-        return self.entry.options.get(CONF_BROWSER_URL, "")
+        return browser_origin(self.entry.options.get(CONF_BROWSER_URL)) or ""
 
 
     def init_device(self, unique_id):
@@ -726,13 +817,11 @@ class NWeatherAPI:
     def register_update_state(self, unique_id, cb):
         """Register device update function to update entity state."""
         if not self.unique[unique_id].get(DEVICE_UPDATE):
-            _LOGGER.info(f"[{BRAND}] Register device => {unique_id} [{self.area}]")
             self.unique[unique_id][DEVICE_UPDATE] = cb
 
     def unregister_update_state(self, unique_id):
         """Unregister device update function."""
         if self.unique[unique_id][DEVICE_UPDATE] is not None:
-            _LOGGER.info(f"[{BRAND}] Unregister device => {unique_id} [{self.area}]")
             self.unique[unique_id][DEVICE_UPDATE] = None
             
     @overload
@@ -755,12 +844,12 @@ class NWeatherAPI:
                 val = None
 
             return val
-        except (AttributeError, KeyError, TypeError, ValueError) as e:
-            _LOGGER.error( f"[{BRAND}] _bs4_select_one Error {tag} : {e}" )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
 
     
-    def _local_air_url(self, soup: HtmlNode, weather_url: str) -> str | None:
-        """Return the weather page's local air-quality link if it stays on Naver search."""
+    def _local_air_url(self, soup: HtmlNode, area: str, catalog: AreaCatalog) -> str | None:
+        """Use a weather-page hint only to choose a verified public search suffix."""
         for item in _select_nodes(soup, AIR_LINK_ITEM_SELECTOR):
             if self._bs4_select_one(item, "strong.title") != AIR_LINK_TITLE:
                 continue
@@ -770,31 +859,35 @@ class NWeatherAPI:
             if not isinstance(href, str):
                 return None
             try:
-                target = urljoin(weather_url, href)
-                parts = urlsplit(target)
-                host = parts.hostname
-                port = parts.port
+                parts = urlsplit(urljoin(search_url(area), href))
+                queries = parse_qs(
+                    parts.query, keep_blank_values=True, errors="strict", max_num_fields=32
+                ).get("query", [])
             except ValueError:
                 return None
             if (
                 parts.scheme != "https"
-                or host != AIR_LINK_HOST
-                or port is not None
-                or parts.username is not None
-                or parts.password is not None
-                or urldefrag(target).url == weather_url
+                or parts.netloc.lower() != AIR_LINK_HOST
+                or parts.path != "/search.naver"
+                or parts.fragment
+                or len(queries) != 1
             ):
                 return None
-            return target
+            local_area = catalog.air_label(queries[0], area)
+            return search_url(local_area, "미세먼지") if local_area is not None else None
         return None
 
     async def _browser_page(self, session, url: str) -> str | None:
         """Try the browser service, leaving this page's direct request as fallback."""
+        origin = self.browser_url
+        if not origin:
+            return None
         try:
             response = await session.get(
-                self.browser_url + "/render",
+                origin + "/render",
                 params={"url": url},
                 timeout=ClientTimeout(total=60),
+                allow_redirects=False,
             )
             try:
                 if response.status == 200:
@@ -802,18 +895,39 @@ class NWeatherAPI:
                 _LOGGER.debug("브라우저 서비스 응답 상태: %s", response.status)
             finally:
                 response.release()
-        except (ClientError, TimeoutError) as error:
-            _LOGGER.debug("브라우저 서비스 오류: %s", type(error).__name__)
+        except (ClientError, TimeoutError):
+            _LOGGER.debug("브라우저 서비스에 연결하지 못했습니다.")
         return None
 
-    async def update(self):
-        """Update function for updating api information."""
+    async def _direct_page(self, session, url: str, headers: dict[str, str]) -> str:
+        """Fetch a built search URL without following a redirect."""
+        response = await session.get(
+            url, headers=headers, timeout=ClientTimeout(total=30), allow_redirects=False
+        )
         try:
-            area = self.area
-            if area is None:
-                raise ValueError(f"위치 센서 {self.location_entity}의 Locality 속성이 없습니다.")
-            url = BSE_URL.format(area)
-            url_air = url.replace("날씨", "미세먼지")
+            if response.status != 200:
+                raise UpdateFailed("네이버 검색 응답을 사용할 수 없습니다.")
+            return await response.text()
+        finally:
+            response.release()
+
+    async def update(self, area: str | None = None):
+        """Fetch weather and air data for a single selected area."""
+        if area is None:
+            selection = await self.async_select_area()
+            area = selection[0] if selection is not None else None
+            catalog = self._catalog
+        else:
+            catalog = await self.async_prepare_areas()
+        label = (
+            catalog.weather_area(area, fixed=self.location_entity is None)
+            if area is not None and catalog is not None else None
+        )
+        if catalog is None or label is None:
+            raise UpdateFailed("조회에 사용할 공개 지역을 확인할 수 없습니다.")
+        try:
+            area = search_query(label)
+            url = search_url(label)
 
             hdr = {
                 "User-Agent": (
@@ -832,24 +946,12 @@ class NWeatherAPI:
 
             session = async_get_clientsession(self.hass)
 
-            weather_html = await self._browser_page(session, url) if self.browser_url else None
+            weather_html = await self._browser_page(session, url)
             if weather_html is None:
-                response = await session.get(url, headers=hdr, timeout=ClientTimeout(total=30))
-                response.raise_for_status()
-                weather_html = await response.text()
+                weather_html = await self._direct_page(session, url, hdr)
 
             soup = BeautifulSoup(weather_html, "html.parser")
 
-            #미세먼지
-            # A query of only the area and "미세먼지" often returns no local values.
-            url_air = self._local_air_url(soup, url) or url_air
-            air_html = await self._browser_page(session, url_air) if self.browser_url else None
-            if air_html is None:
-                air = await session.get(url_air, headers=hdr, timeout=ClientTimeout(total=30))
-                air.raise_for_status()
-                air_html = await air.text()
-
-            bs4air = BeautifulSoup(air_html, "html.parser")
             reference_time = datetime.now(KST)
 
             # 지역
@@ -949,7 +1051,6 @@ class NWeatherAPI:
                 condition = None
                 
             self._bs4_select_one(soup, "div.weather_info > div > div > div.weather_graphic > div.weather_main > i > span.blind")
-            #eLog(contdition_blind_text)
             
             # 비시작시간
             rainyStart    = "비안옴"
@@ -1079,11 +1180,23 @@ class NWeatherAPI:
                         # 내일 오후상태
                         tomorrowAState = cell_w[1].text
 
-                except (AttributeError, IndexError, KeyError, TypeError, ValueError) as ex:
-                    eLog(ex)
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    continue
 
+
+            if not has_usable_weather(NowTemp, NowWeather, weathertype, forecast, forecast_hour):
+                raise EmptyWeatherResponse("네이버 날씨 응답에 유효한 날씨 데이터가 없습니다.")
 
             publication_times = parse_publication_times(soup, reference_time)
+
+            #미세먼지
+            # A query of only the area and "미세먼지" often returns no local values.
+            url_air = self._local_air_url(soup, label, catalog) or search_url(label, "미세먼지")
+            air_html = await self._browser_page(session, url_air)
+            if air_html is None:
+                air_html = await self._direct_page(session, url_air, hdr)
+
+            bs4air = BeautifulSoup(air_html, "html.parser")
 
             # 미세먼지, 초미세먼지, 오존 지수
             FineDust           = self._bs4_select_one(bs4air, "div.state_info:nth-of-type(1) div.grade div.text_box > span.num")
@@ -1176,9 +1289,10 @@ class NWeatherAPI:
                 "airOfferInfoUpdate": offerInfo
             }
             self.result_area = area
-            
-            _LOGGER.info(f"[{BRAND}] Update weather information -> {self.result}")
-            
-        except Exception as ex:
-            _LOGGER.error(f"[{BRAND}] Failed to update NWeather API status Error: {ex}")
+
+            _LOGGER.debug("네이버 날씨와 대기질 정보를 갱신했습니다.")
+
+        except EmptyWeatherResponse:
             raise
+        except Exception:
+            raise UpdateFailed("네이버 날씨 정보를 갱신할 수 없습니다.") from None

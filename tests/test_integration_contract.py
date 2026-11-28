@@ -10,7 +10,8 @@ import unittest
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, PropertyMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, quote_plus, urlsplit
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 INTEGRATION = REPOSITORY / "custom_components" / "naver_weather_custom"
@@ -85,6 +86,7 @@ def install_home_assistant_shims() -> None:
     websocket_api = _module("homeassistant.components.websocket_api")
     websocket_connection = _module("homeassistant.components.websocket_api.connection")
     websocket_decorators = _module("homeassistant.components.websocket_api.decorators")
+    device_registry = _module("homeassistant.helpers.device_registry")
     entity_registry = _module("homeassistant.helpers.entity_registry")
     sensor = _module("homeassistant.components.sensor")
     weather = _module("homeassistant.components.weather")
@@ -107,7 +109,7 @@ def install_home_assistant_shims() -> None:
     _set_attributes(selector, EntitySelectorConfig=lambda **kwargs: kwargs)
     _set_attributes(homeassistant, exceptions=exceptions)
     _set_attributes(helpers, update_coordinator=update_coordinator)
-    _set_attributes(helpers, entity_registry=entity_registry)
+    _set_attributes(helpers, device_registry=device_registry, entity_registry=entity_registry)
     _set_attributes(components, frontend=frontend, http=http, websocket_api=websocket_api)
     _set_attributes(frontend, add_extra_js_url=Mock())
     _set_attributes(http, server=http_server)
@@ -322,9 +324,14 @@ device_module = importlib.import_module(
     "custom_components.naver_weather_custom.nweather_device"
 )
 const_module = importlib.import_module("custom_components.naver_weather_custom.const")
+area_module = importlib.import_module("custom_components.naver_weather_custom.query_area")
 weather_module = importlib.import_module("custom_components.naver_weather_custom.weather")
 sensor_module = importlib.import_module("custom_components.naver_weather_custom.sensor")
 integration_module = importlib.import_module("custom_components.naver_weather_custom")
+
+
+def _search_url(query: str) -> str:
+    return const_module.BSE_URL.format(quote_plus(query))
 
 
 _MISSING = object()
@@ -352,6 +359,9 @@ class FakeHass:
         self.data: dict[str, object] = {}
         self.config = types.SimpleNamespace(components=set())
         self.http = None
+
+    async def async_add_executor_job(self, function, *args):
+        return await asyncio.to_thread(function, *args)
 
 
 class FakeNode:
@@ -688,19 +698,29 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertEqual(coordinator.last_good_refresh, 50_000.0 - 600)
 
     def test_restore_accepts_a_payload_without_a_weather_type(self):
-        payload = {"saved_at": 10_000.0 - 600, "result": {"NowTemp": "13.8"},
-                   "forecast": [], "forecast_hour": [], "weathertype": None}
-        api, coordinator = self._restore_case(payload)
-        with patch.object(coordinator_module, "time", return_value=10_000.0):
-            asyncio.run(coordinator.async_config_entry_first_refresh())
-        self.assertIsNone(api.weathertype)
-        self.assertEqual(api.result, {"NowTemp": "13.8"})
+        hourly_row = {"datetime": {"__datetime__": "2030-01-01T12:00:00+09:00"}, "native_wind_speed": 0}
+        for result, hourly in (({"NowTemp": "13.8"}, []), ({"NowTemp": 0}, []), ({}, [hourly_row])):
+            with self.subTest(result=result, hourly=hourly):
+                payload = {"saved_at": 10_000.0 - 600, "result": result, "forecast": [],
+                           "forecast_hour": hourly, "weathertype": None}
+                api, coordinator = self._restore_case(payload)
+                with patch.object(coordinator_module, "time", return_value=10_000.0):
+                    asyncio.run(coordinator.async_config_entry_first_refresh())
+                self.assertIsNone(api.weathertype)
+                self.assertEqual(api.result, result)
+                if hourly:
+                    self.assertEqual(api.forecast_hour[0]["native_wind_speed"], 0)
 
     def test_failed_first_refresh_without_usable_stored_payload_stays_not_ready(self):
-        recent = {"saved_at": 10_000.0 - 600, "result": {}, "forecast": [],
+        recent = {"saved_at": 10_000.0 - 600, "result": {"NowTemp": "13.8"}, "forecast": [],
                   "forecast_hour": [], "weathertype": ""}
         cases = {
             "nothing stored": None,
+            "empty weather": {**recent, "result": {}},
+            "time only": {**recent, "result": {"NowTemp": None}, "forecast_hour": [
+                {"datetime": {"__datetime__": "2030-01-01T12:00:00+09:00"},
+                 "native_temperature": None, "condition": None},
+            ]},
             "an hour old": {**recent, "saved_at": 10_000.0 - 3600},
             "from the future": {**recent, "saved_at": 10_000.0 + 1},
             "missing key": {key: value for key, value in recent.items() if key != "forecast"},
@@ -721,8 +741,8 @@ class IntegrationContractTest(unittest.TestCase):
         source = (INTEGRATION / "api_nweather.py").read_text(encoding="utf-8")
         self.assertNotIn("client_context", source)
         self.assertNotIn("ssl=", source)
-        self.assertEqual(source.count("session.get(url, headers=hdr, timeout="), 1)
-        self.assertEqual(source.count("session.get(url_air, headers=hdr, timeout="), 1)
+        self.assertIn("session = async_get_clientsession(self.hass)", source)
+        self.assertIn("allow_redirects=False", source)
 
     def test_platforms_share_coordinator_and_never_poll_independently(self):
         init_source = (INTEGRATION / "__init__.py").read_text(encoding="utf-8")
@@ -740,22 +760,22 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertNotIn("async def async_update", weather_source)
 
     def test_new_entries_use_canonical_area_without_legacy_identity_rewrites(self):
-        self.assertEqual(config_flow_module.canonical_area("  Seoul\tStation  "), "seoul station")
-        self.assertEqual(config_flow_module.canonical_area("  \n"), "날씨")
         flow = config_flow_module.ConfigFlow()
+        flow.hass = FakeHass()
         legacy_entry = FakeEntry("Seoul Station", unique_id="legacy raw area")
         flow._async_current_entries = lambda: [legacy_entry]
-        self.assertTrue(flow._area_is_configured("seoul station"))
+        self.assertTrue(flow._area_is_configured("서울역", area_module.public_areas()))
         duplicate = asyncio.run(flow.async_step_user({"area": " Seoul  Station "}))
         self.assertEqual(duplicate, {"type": "abort", "reason": "already_configured"})
         self.assertEqual(legacy_entry.unique_id, "legacy raw area")
 
         new_flow = config_flow_module.ConfigFlow()
+        new_flow.hass = FakeHass()
         new_flow._async_current_entries = list
         created = asyncio.run(new_flow.async_step_user({"area": " Seoul  Station "}))
         self.assertEqual(created["type"], "create_entry")
-        self.assertEqual(new_flow.unique_id, "seoul station")
-        self.assertNotEqual(new_flow.unique_id, "")
+        self.assertEqual(new_flow.unique_id, "서울역")
+        self.assertEqual(created["data"], {"area": "서울역"})
 
     def test_options_keep_today_but_cannot_change_area(self):
         source = (INTEGRATION / "config_flow.py").read_text(encoding="utf-8")
@@ -800,6 +820,8 @@ class IntegrationContractTest(unittest.TestCase):
         for address in ("http://browser.invalid:8765", "https://browser.invalid"):
             entry.options["browser_url"] = address
             self.assertEqual(api.browser_url, address)
+        entry.options["browser_url"] = "https://browser.invalid/not-an-origin"
+        self.assertEqual(api.browser_url, "")
         entry.options.pop("browser_url")
         self.assertEqual(api.browser_url, "")
 
@@ -817,7 +839,8 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertEqual(call.kwargs["params"], {"url": url})
         self.assertEqual(call.kwargs["timeout"].total, 60)
         response.release.assert_called_once_with()
-        for failure in (502, api_module.ClientError(url), TimeoutError(url)):
+        self.assertFalse(call.kwargs["allow_redirects"])
+        for failure in (302, 502, api_module.ClientError(url), TimeoutError(url)):
             with self.subTest(failure=type(failure).__name__):
                 response.reset_mock()
                 session.get.side_effect = failure if isinstance(failure, Exception) else None
@@ -834,6 +857,16 @@ class IntegrationContractTest(unittest.TestCase):
             ("", None), (" \t ", None),
             ("http://browser.invalid:8765/", "http://browser.invalid:8765"),
             (" https://browser.invalid/ ", "https://browser.invalid"),
+            ("http://renderer", "http://renderer"),
+            ("http://192.0.2.25:8765", "http://192.0.2.25:8765"),
+            ("https://[2001:db8::1]:8443/", "https://[2001:db8::1]:8443"),
+            ("http://[::1]", "http://[::1]"),
+            ("http://[fe80::1%25renderer]:8765", "http://[fe80::1%25renderer]:8765"),
+            ("https://렌더러.invalid", "https://xn--9m1b40gyc.invalid"),
+            ("https://fa\u00df.invalid:8443/", "https://xn--fa-hia.invalid:8443"),
+            ("https://\u03c2.invalid", "https://xn--3xa.invalid"),
+            ("https://render\u00ader.invalid:8443/", False),
+            ("https://browser.invalid.", "https://browser.invalid."),
             ("ftp://browser.invalid", False), ("http:///missing", False),
             ("http://user:pw@browser.invalid", False),
             ("https://browser.invalid/render", False),
@@ -841,6 +874,15 @@ class IntegrationContractTest(unittest.TestCase):
             ("https://browser.invalid#fragment", False),
             ("http://browser.invalid:bad", False),
             ("http://browser.invalid:99999", False),
+            ("http://browser.invalid:", False),
+            ("http://browser.invalid:0", False),
+            ("https://bad_host.invalid", False),
+            ("https://-browser.invalid", False),
+            ("https://browser..invalid", False),
+            ("https://browser%2einvalid", False),
+            ("http://300.0.2.25", False),
+            ("https://[2001:db8::1]extra", False),
+            ("https://[fe80::1%25]", False),
         ):
             with self.subTest(address=address):
                 flow = config_flow_module.OptionsFlowHandler(FakeEntry())
@@ -869,9 +911,9 @@ class IntegrationContractTest(unittest.TestCase):
 
     def test_air_request_failure_is_still_one_all_or_nothing_refresh(self):
         source = (INTEGRATION / "api_nweather.py").read_text(encoding="utf-8")
-        self.assertIn("air.raise_for_status()", source)
-        self.assertLess(source.index("air.raise_for_status()"), source.rindex("self.result = {"))
-        self.assertIn("Failed to update NWeather API status", source)
+        self.assertIn("air_html = await self._direct_page(session, url_air, hdr)", source)
+        self.assertLess(source.index("air_html = await self._direct_page"), source.rindex("self.result = {"))
+        self.assertIn('raise UpdateFailed("네이버 날씨 정보를 갱신할 수 없습니다.") from None', source)
 
     def test_existing_identity_constants_are_unchanged(self):
         self.assertEqual(const_module.DOMAIN, "naver_weather_custom")
@@ -1148,6 +1190,56 @@ class IntegrationContractTest(unittest.TestCase):
 class LocationForecastContractTest(unittest.TestCase):
     """Protect moving-location queries, stable identities and forecast sensors."""
 
+    def test_catalog_verifies_public_labels_and_reduces_only_recognized_details(self):
+        catalog = area_module.public_areas()
+        for value, expected in (
+            ("", "날씨"),
+            (None, "날씨"),
+            ("서울역", "서울역"),
+            ("서울시 중구 신당\uff15동", "서울특별시 중구 신당5동"),
+            ("서울 종로구 종로1·2·3·4가동", "서울특별시 종로구 종로1·2·3·4가동"),
+            ("창원시 대방동", "창원시 대방동"),
+            ("서울 동작구 대방동", "서울특별시 동작구 대방동"),
+            ("부산광역시 창원시 대방동", None),
+            ("대방동", None),
+            ("중구", None),
+            ("검증되지않은위치", None),
+            ("서울 명동 테스트로 \uff11\uff15 901호", "서울특별시 중구 명동"),
+            ("%EC%84%9C%EC%9A%B8 명동 123호", "서울특별시 중구 명동"),
+            ("서울 명동 person@example.invalid", "서울특별시 중구 명동"),
+            ("person@example.invalid", None),
+            (False, None),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(catalog.fixed(value), expected)
+        self.assertEqual(catalog.sensor("부산", "검증되지않은위치 123호"), "부산광역시")
+        self.assertIsNone(catalog.sensor("서울역", "명동"))
+        self.assertIsNone(catalog.sensor("식별할 수 없는 좌표 12.345, 87.654", None))
+
+    def test_new_entry_and_import_keep_safe_values_and_reject_unverified_input(self):
+        flow = config_flow_module.ConfigFlow()
+        flow.hass, flow._async_current_entries = FakeHass(), list
+        for method in (flow.async_step_user, flow.async_step_import):
+            approved = asyncio.run(method({"area": "서울 명동 123호", "today": True}))
+            self.assertEqual(approved, {
+                "type": "create_entry", "title": "서울특별시 중구 명동",
+                "data": {"area": "서울특별시 중구 명동", "today": True},
+            })
+        unavailable = {"area": "비공개시험표식 123호"}
+        user = asyncio.run(flow.async_step_user(unavailable))
+        yaml = asyncio.run(flow.async_step_import(unavailable))
+        self.assertEqual(user["errors"], {"area": "invalid_area"})
+        self.assertEqual(yaml, {"type": "abort", "reason": "invalid_area"})
+
+    def test_unverified_explicit_area_never_opens_http_session(self):
+        api = api_module.NWeatherAPI(FakeHass(), FakeEntry(options={"browser_url": "https://browser.invalid"}), 1)
+        session = Mock(get=AsyncMock(side_effect=ValueError("synthetic transport marker")))
+        with patch.object(api_module, "async_get_clientsession", return_value=session) as get_session:
+            for area in ("비공개시험표식 123호", " ", "%25EC%2584%259C%25EC%259A%25B8"):
+                with self.subTest(area=area), self.assertRaises(api_module.UpdateFailed):
+                    asyncio.run(api.update(area))
+            get_session.assert_not_called()
+
     def _location_api(self, attributes=None):
         hass = FakeHass()
         if attributes is not None:
@@ -1156,13 +1248,15 @@ class LocationForecastContractTest(unittest.TestCase):
             )
         entry = FakeEntry()
         entry.data = {"location_entity": "sensor.synthetic_location", "today": True}
-        return api_module.NWeatherAPI(hass, entry, 1)
+        api = api_module.NWeatherAPI(hass, entry, 1)
+        asyncio.run(api.async_prepare_areas())
+        return api
 
     def _update_api(self, api, summary=None, on_request=None):
         soup = Mock()
         soup.select.return_value = []
         soup.find.return_value = None
-        response = Mock(text=AsyncMock(return_value="<html></html>"))
+        response = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
 
         async def get(*args, **kwargs):
             if on_request is not None:
@@ -1172,6 +1266,8 @@ class LocationForecastContractTest(unittest.TestCase):
         session = Mock(get=AsyncMock(side_effect=get))
 
         def select_one(node, selector, *args):
+            if selector == "div.temperature_text":
+                return "15°"
             if selector == "div.weather_info > div > div > div.temperature_info > dl":
                 return summary
             return None
@@ -1182,38 +1278,25 @@ class LocationForecastContractTest(unittest.TestCase):
             asyncio.run(api.update())
         return session
 
-    def test_location_parts_normalize_before_building_safe_queries(self):
-        cases = [
-            (None, None), (False, None), (27, None), ([], None),
-            ("", None), (" \t\n ", None), ("N/A", None), (" n/a ", None),
-            (" N/a ", None), ("& &", None), ("Seoul &", "Seoul"),
-            ("  테스트시\t  가상구  ", "테스트시 가상구"),
-            ("테스트·시-1.2\t#가상동?x=2", "테스트·시-1.2 가상동x2"),
-            ("N / A", "N A"),
-        ]
-        for value, expected in cases:
-            with self.subTest(value=value):
-                self.assertEqual(api_module.location_part(value), expected)
-
     def test_location_area_follows_live_attributes_and_keeps_last_valid_area(self):
         api = self._location_api()
         self.assertIsNone(api.area)
         self.assertEqual(api.entity_key, "location_entry")
         state = types.SimpleNamespace(attributes={
-            "Locality": " 테스트시 & ", "Sub Locality": " 가상동# "
+            "Locality": " 서울특별시 중구 & ", "Sub Locality": " 명동 123호 "
         })
         api.hass.states[api.location_entity] = state
-        self.assertEqual(api.area, "테스트시 가상동 날씨")
+        self.assertEqual(api.area, "서울특별시 중구 명동 날씨")
         for locality in (None, "", "n/a", "& &", 1):
-            state.attributes = {"Locality": locality, "Sub Locality": "다른동"}
-            self.assertEqual(api.area, "테스트시 가상동 날씨")
+            state.attributes = {"Locality": locality, "Sub Locality": "중1동"}
+            self.assertEqual(api.area, "서울특별시 중구 명동 날씨")
         for sub_locality in (None, "N/A", 1, " "):
-            state.attributes = {"Locality": "다른시", "Sub Locality": sub_locality}
-            self.assertEqual(api.area, "다른시 날씨")
+            state.attributes = {"Locality": "부산광역시 해운대구", "Sub Locality": sub_locality}
+            self.assertEqual(api.area, "부산광역시 해운대구 날씨")
         api.hass.states.clear()
-        self.assertEqual(api.area, "다른시 날씨")
+        self.assertEqual(api.area, "부산광역시 해운대구 날씨")
         self.assertEqual(api.entity_key, "location_entry")
-        no_city = self._location_api({"Sub Locality": "가상동"})
+        no_city = self._location_api({"Sub Locality": "명동"})
         self.assertIsNone(no_city.area)
 
     def test_location_entity_data_precedes_options_and_fixed_areas_stay_unchanged(self):
@@ -1224,82 +1307,199 @@ class LocationForecastContractTest(unittest.TestCase):
         self.assertEqual(api.location_entity, "sensor.other_location")
         for area, options, expected in (
             ("날씨", {}, "날씨"),
-            ("테스트시", {}, "테스트시 날씨"),
-            ("테스트시", {"area": "다른시"}, "다른시 날씨"),
+            ("서울특별시 중구", {}, "서울특별시 중구 날씨"),
+            ("서울특별시 중구", {"area": "부산광역시 해운대구"}, "부산광역시 해운대구 날씨"),
         ):
             with self.subTest(area=area, options=options):
                 fixed = api_module.NWeatherAPI(FakeHass(), FakeEntry(area, options=options), 1)
                 self.assertIsNone(fixed.location_entity)
+                asyncio.run(fixed.async_prepare_areas())
                 self.assertEqual(fixed.area, expected)
                 self.assertEqual(fixed.entity_key, expected)
 
     def test_missing_initial_location_fails_before_requesting_any_page(self):
-        api = self._location_api({"Locality": "N/A", "Sub Locality": "가상동"})
+        api = self._location_api({"Locality": "N/A", "Sub Locality": "명동"})
         with patch.object(api_module, "async_get_clientsession") as get_session:
-            with self.assertRaisesRegex(ValueError, "sensor.synthetic_location"):
+            with self.assertRaisesRegex(api_module.UpdateFailed, "공개 지역"):
                 asyncio.run(api.update())
             get_session.assert_not_called()
         self.assertEqual(api.result, {})
         self.assertIsNone(api.result_area)
 
     def test_update_reads_area_once_across_both_requests_and_records_that_area(self):
-        api = self._location_api({"Locality": "테스트시", "Sub Locality": "첫동"})
+        api = self._location_api({
+            "Locality": "서울특별시 중구", "Sub Locality": "명동 734호 비공개시험표식",
+        })
         api.result = {"Humidity": "61"}
-        api.result_area = "테스트시 첫동 날씨"
+        api.result_area = "서울특별시 중구 명동 날씨"
+
+        states = Mock(wraps=api.hass.states)
+        state = api.hass.states[api.location_entity]
 
         def move():
-            api.hass.states[api.location_entity].attributes = {
-                "Locality": "다른시", "Sub Locality": "다음동"
-            }
+            state.attributes = {"Locality": "부산광역시 해운대구", "Sub Locality": "중1동"}
 
-        area_getter = vars(type(api))["area"].fget
-        with patch.object(type(api), "area", new_callable=PropertyMock) as area:
-            area.side_effect = lambda: area_getter(api)
+        with patch.object(api.hass, "states", states):
             session = self._update_api(api, on_request=move)
-            self.assertEqual(area.call_count, 1)
+            states.get.assert_called_once_with(api.location_entity)
         self.assertEqual(
             [call.args[0] for call in session.get.await_args_list],
-            [const_module.BSE_URL.format("테스트시 첫동 날씨"),
-             const_module.BSE_URL.format("테스트시 첫동 미세먼지")],
+            [_search_url("서울특별시 중구 명동 날씨"),
+             _search_url("서울특별시 중구 명동 미세먼지")],
         )
-        self.assertEqual(api.result_area, "테스트시 첫동 날씨")
+        self.assertEqual(api.result_area, "서울특별시 중구 명동 날씨")
+        self.assertNotIn("비공개시험표식", repr(session.get.await_args_list))
         self.assertEqual(api.result["Humidity"], "61")
-        self.assertEqual(api.area, "다른시 다음동 날씨")
+        self.assertEqual(api.area, "부산광역시 해운대구 중1동 날씨")
+
+    def test_coordinate_query_uses_exact_direct_and_browser_urls(self):
+        point = (37.56656, 126.97814)
+        weather_url = _search_url("서울특별시 중구 명동 날씨")
+        fallback_air_url = _search_url("서울특별시 중구 명동 미세먼지")
+        linked_air_url = _search_url("중구 명동 미세먼지")
+        browser = "https://browser.invalid"
+        for use_browser, use_link in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(browser=use_browser, air_link=use_link):
+                api = self._location_api({"Location": point, "Locality": "인천광역시"})
+                if use_browser:
+                    api.entry.options["browser_url"] = browser
+                link = Mock(get=Mock(return_value=linked_air_url + "&tracking=private-area" if use_link else "https://other.invalid/"))
+                card = FakeNode(selections={"strong.title": [FakeNode("미세먼지")], "a[href]": [link]})
+                soup = Mock(
+                    select=Mock(side_effect=lambda selector, card=card: [card] if selector == api_module.AIR_LINK_ITEM_SELECTOR else []),
+                    select_one=Mock(side_effect=lambda selector: FakeNode("15°") if selector == "div.temperature_text" else None),
+                    find=Mock(return_value=None),
+                )
+                response = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
+                session = Mock(get=AsyncMock(return_value=response))
+                executor = AsyncMock(wraps=api.hass.async_add_executor_job)
+                coordinator = coordinator_module.NWeatherDataUpdateCoordinator(api.hass, api, api.entry)
+                with (
+                    patch.object(api.hass, "async_add_executor_job", executor),
+                    patch.object(api_module, "async_get_clientsession", return_value=session),
+                    patch.object(api_module, "BeautifulSoup", return_value=soup),
+                    self.assertLogs(api_module._LOGGER, level="DEBUG") as logs,
+                ):
+                    asyncio.run(coordinator.async_config_entry_first_refresh())
+                executor.assert_awaited_once_with(api_module.resolve_admin_area, *point)
+                urls = [weather_url, linked_air_url if use_link else fallback_air_url]
+                requests = session.get.await_args_list
+                self.assertEqual(len(requests), 2)
+                for request, url in zip(requests, urls, strict=True):
+                    self.assertFalse(request.kwargs["allow_redirects"])
+                    target = request.kwargs["params"]["url"] if use_browser else request.args[0]
+                    parts = urlsplit(target)
+                    self.assertEqual((parts.scheme, parts.netloc, parts.path), (
+                        "https", "search.naver.com", "/search.naver",
+                    ))
+                    self.assertEqual(parse_qs(parts.query), parse_qs(urlsplit(url).query))
+                    self.assertNotIn("private-area", target)
+                    if use_browser:
+                        self.assertEqual(request.args, (browser + "/render",))
+                        self.assertEqual(request.kwargs["params"], {"url": url})
+                    else:
+                        self.assertEqual(request.args, (url,))
+                        self.assertNotIn("params", request.kwargs)
+                for coordinate in point:
+                    self.assertNotIn(str(coordinate), repr(requests))
+                    self.assertNotIn(str(coordinate), repr(coordinator._store.data))
+                    self.assertNotIn(str(coordinate), " ".join(logs.output))
+
+    def test_coordinate_win_remembers_current_name_and_keeps_snapshot(self):
+        state_id = "sensor.synthetic_location"
+        api = self._location_api({"Locality": "인천광역시"})
+        api.hass.states[state_id].attributes = {
+            "Location": [37.56360, 126.98220], "Locality": " 광주광역시 동구 & ", "Sub Locality": " 충장동 123호 ",
+        }
+
+        async def resolve(function, *point):
+            api.hass.states[state_id].attributes = {"Locality": "대구광역시", "Location": [37.57000, 126.97680]}
+            return await asyncio.to_thread(function, *point)
+
+        with patch.object(api.hass, "async_add_executor_job", resolve):
+            requests = self._update_api(api).get.await_args_list
+        self.assertEqual(
+            [request.args[0] for request in requests],
+            [_search_url("서울특별시 중구 소공동 날씨"),
+             _search_url("서울특별시 중구 소공동 미세먼지")],
+        )
+        api.hass.states.clear()
+        self.assertEqual(
+            [request.args[0] for request in self._update_api(api).get.await_args_list],
+            [_search_url("광주광역시 동구 충장동 날씨"),
+             _search_url("광주광역시 동구 충장동 미세먼지")],
+        )
+        api.hass.states[state_id] = types.SimpleNamespace(
+            attributes={"Location": [0.0, 0.0], "Locality": "대전광역시"}
+        )
+        self.assertEqual(
+            [request.args[0] for request in self._update_api(api).get.await_args_list],
+            [_search_url("대전광역시 날씨"), _search_url("대전광역시 미세먼지")],
+        )
+
+    def test_coordinate_only_entry_waits_without_advancing_fetch_gap_when_location_is_lost(self):
+        api = self._location_api({"Location": [37.57000, 126.97680]})
+        coordinator = coordinator_module.NWeatherDataUpdateCoordinator(api.hass, api, api.entry)
+        soup = Mock()
+        soup.select.return_value = []
+        soup.select_one.side_effect = lambda selector: FakeNode("15°") if selector == "div.temperature_text" else None
+        soup.find.return_value = None
+        session = Mock(get=AsyncMock(return_value=Mock(status=200, text=AsyncMock(return_value="<html></html>"))))
+        with (
+            patch.object(api_module, "async_get_clientsession", return_value=session),
+            patch.object(api_module, "BeautifulSoup", return_value=soup),
+            patch.object(coordinator_module, "FETCH_GAP", 0),
+            patch.object(coordinator_module, "monotonic", return_value=100.0) as clock,
+        ):
+            asyncio.run(coordinator.async_config_entry_first_refresh())
+            self.assertEqual(parse_qs(urlsplit(session.get.await_args_list[0].args[0]).query),
+                             {"query": ["서울특별시 종로구 사직동 날씨"]})
+            fetch = api.hass.data[f"{const_module.DOMAIN}_fetch"]
+            self.assertEqual(fetch.last_end, 100.0)
+            api.hass.states.clear()
+            session.get.reset_mock()
+            clock.return_value = 110.0
+            self.assertIs(asyncio.run(coordinator._async_update_data()), coordinator.data)
+            self.assertEqual(fetch.last_end, 100.0)
+            self.assertEqual(coordinator.last_good_refresh, 100.0)
+            session.get.assert_not_awaited()
 
     def test_missing_humidity_is_retained_only_for_the_same_location(self):
         for previous_area, summary, expected in (
-            ("테스트시 가상동 날씨", None, "61"),
-            ("다른시 다른동 날씨", None, None),
+            ("서울특별시 중구 명동 날씨", None, "61"),
+            ("부산광역시 해운대구 중1동 날씨", None, None),
             (None, None, None),
-            ("다른시 다른동 날씨", "습도 62", "62"),
-            ("테스트시 가상동 날씨", "습도 101", "61"),
+            ("부산광역시 해운대구 중1동 날씨", "습도 62", "62"),
+            ("서울특별시 중구 명동 날씨", "습도 101", "61"),
         ):
             with self.subTest(previous_area=previous_area, summary=summary):
-                api = self._location_api({"Locality": "테스트시", "Sub Locality": "가상동"})
+                api = self._location_api({"Locality": "서울특별시 중구", "Sub Locality": "명동"})
                 api.result = {"Humidity": "61"}
                 api.result_area = previous_area
                 self._update_api(api, summary)
                 self.assertEqual(api.result["Humidity"], expected)
-                self.assertEqual(api.result_area, "테스트시 가상동 날씨")
-        fixed = api_module.NWeatherAPI(FakeHass(), FakeEntry("테스트시"), 1)
+                self.assertEqual(api.result_area, "서울특별시 중구 명동 날씨")
+        fixed = api_module.NWeatherAPI(FakeHass(), FakeEntry("서울특별시 중구"), 1)
         fixed.result = {"Humidity": "61"}
-        fixed.result_area = "다른시 날씨"
+        fixed.result_area = "부산광역시 해운대구 날씨"
         self._update_api(fixed)
         self.assertEqual(fixed.result["Humidity"], "61")
 
     def test_failed_location_refresh_keeps_the_last_successful_result_area(self):
-        api = self._location_api({"Locality": "다른시"})
+        api = self._location_api({"Locality": "부산광역시 해운대구"})
         previous_result = {"Humidity": "61"}
-        api.result, api.result_area = previous_result, "테스트시 날씨"
+        api.result, api.result_area = previous_result, "서울특별시 중구 날씨"
         session = Mock(get=AsyncMock(side_effect=RuntimeError("synthetic failure")))
         with patch.object(api_module, "async_get_clientsession", return_value=session):
-            with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
+            with self.assertRaisesRegex(api_module.UpdateFailed, "네이버 날씨") as caught:
                 asyncio.run(api.update())
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertNotIn("synthetic failure", str(caught.exception))
         self.assertIs(api.result, previous_result)
-        self.assertEqual(api.result_area, "테스트시 날씨")
+        self.assertEqual(api.result_area, "서울특별시 중구 날씨")
 
     def test_restored_location_payload_does_not_inherit_humidity_without_a_known_area(self):
-        api = self._location_api({"Locality": "테스트시"})
+        api = self._location_api({"Locality": "서울특별시 중구"})
         coordinator = coordinator_module.NWeatherDataUpdateCoordinator(FakeHass(), api, api.entry)
         coordinator._store.data = {
             "saved_at": 1000.0, "result": {"Humidity": "61"},
@@ -1323,9 +1523,9 @@ class LocationForecastContractTest(unittest.TestCase):
         self.assertEqual(weather.unique_id, "location_entry:Naver Weather Custom")
         callback = Mock()
         api.register_update_state(sensor.unique_id, callback)
-        for locality in ("테스트시", "다른시"):
+        for locality in ("서울특별시 중구", "부산광역시 해운대구"):
             api.hass.states[api.location_entity] = types.SimpleNamespace(attributes={
-                "Locality": locality, "Sub Locality": "가상동"
+                "Locality": locality, "Sub Locality": "명동"
             })
             api.device_update("NowTemp")
             self.assertEqual(sensor.unique_id, "location_entry:NowTemp")
@@ -1369,7 +1569,7 @@ class LocationForecastContractTest(unittest.TestCase):
                 self.assertIsNone(entity.state)
 
     def test_forecast_sensors_use_the_registered_weather_converter_and_first_condition(self):
-        api = self._location_api({"Locality": "테스트시"})
+        api = self._location_api({"Locality": "서울특별시 중구"})
         api.forecast_hour = [{"datetime": "2030-01-01T00:00:00+00:00", "native_temperature": 20}]
         api.forecast = [{
             "datetime": "2030-01-01T00:00:00+00:00", "temperature": 22,
@@ -1419,7 +1619,7 @@ class LocationForecastContractTest(unittest.TestCase):
 
     def test_location_user_flow_ignores_area_and_rejects_invalid_locality(self):
         hass = FakeHass()
-        hass.states["sensor.synthetic_location"] = types.SimpleNamespace(attributes={"Locality": "테스트시 &"})
+        hass.states["sensor.synthetic_location"] = types.SimpleNamespace(attributes={"Locality": "서울특별시 중구 &"})
         flow = config_flow_module.ConfigFlow()
         with patch.object(flow, "hass", hass, create=True):
             result = asyncio.run(flow.async_step_user({
@@ -1447,7 +1647,8 @@ class LocationForecastContractTest(unittest.TestCase):
             getattr(entry, storage)["location_entity"] = "sensor.synthetic_location"
             flow = config_flow_module.ConfigFlow()
             with self.subTest(storage=storage), patch.object(flow, "_async_current_entries", return_value=[entry], create=True):
-                self.assertFalse(flow._area_is_configured("날씨"))
+                flow.hass = FakeHass()
+                self.assertFalse(flow._area_is_configured("날씨", area_module.public_areas()))
                 result = asyncio.run(flow.async_step_user({"area": " "}))
                 self.assertEqual(result["type"], "create_entry")
 

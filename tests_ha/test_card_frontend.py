@@ -15,6 +15,7 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components import naver_weather_custom as integration
+from custom_components.naver_weather_custom import coordinator as coordinator_module
 from custom_components.naver_weather_custom.api_nweather import NWeatherAPI
 from custom_components.naver_weather_custom.const import (
     CONF_AREA,
@@ -23,6 +24,7 @@ from custom_components.naver_weather_custom.const import (
     DOMAIN,
     LOCATION,
     NOW_TEMP,
+    PUBLIC_TIME_H,
     SW_VERSION,
     WEATHER_INFO,
 )
@@ -76,7 +78,7 @@ async def test_frontend_registration_failure_keeps_setup_available(hass, monkeyp
 
 
 async def _setup_entry(hass, area, *, location_entity=None, update=None):
-    async def synthetic(api):
+    async def synthetic(api, area: str | None = None):
         api.result = {NOW_TEMP[0]: "21.5", "Condition": "sunny", LOCATION[0]: "검증시 검증구"}
 
     data = {CONF_AREA: area, CONF_TODAY: True}
@@ -108,8 +110,8 @@ async def _lookup(client, entity_id, msg_id):
 
 async def test_card_entities_use_registry_identity_for_fixed_and_current_location(hass, hass_ws_client):
     fixed = await _setup_entry(hass, "검증동")
-    hass.states.async_set("sensor.synthetic_location", "검증시 검증2동", {
-        "Locality": "검증시", "Sub Locality": "검증2동",
+    hass.states.async_set("sensor.synthetic_location", "서울특별시 중구 명동", {
+        "Locality": "서울특별시 중구", "Sub Locality": "명동",
     })
     current = await _setup_entry(hass, "날씨", location_entity="sensor.synthetic_location")
     registry = er.async_get(hass)
@@ -169,13 +171,20 @@ async def test_card_entities_checks_read_permission_for_weather_and_companions(h
     ) - {"NowTemp"}
 
 
-async def test_forecast_only_refresh_is_sent_to_both_subscriptions(hass, hass_ws_client):
+async def test_forecast_only_refresh_is_sent_to_both_subscriptions(hass, hass_ws_client, monkeypatch):
     midnight = datetime(2030, 1, 1, tzinfo=UTC)
+    source_time = "2030-01-01T08:50:00+09:00"
+    wall_clock = midnight.timestamp() - 1
     temperature = 21
     location = "검증시 검증구"
+    monkeypatch.setattr(coordinator_module, "time", lambda: wall_clock)
 
     async def update(api):
-        api.result = {NOW_TEMP[0]: "21.5", "Condition": "sunny", LOCATION[0]: location}
+        nonlocal wall_clock
+        wall_clock += 1
+        api.result = {
+            NOW_TEMP[0]: "21.5", "Condition": "sunny", LOCATION[0]: location, PUBLIC_TIME_H[0]: source_time,
+        }
         api.weathertype = "wt1"
         api.forecast_hour = [{"datetime": midnight, "condition": "sunny", "native_temperature": temperature}]
         api.forecast = [{
@@ -200,10 +209,32 @@ async def test_forecast_only_refresh_is_sent_to_both_subscriptions(hass, hass_ws
         assert reply["type"] == "result" and reply["id"] == msg_id and reply["success"]
         event = await client.receive_json()
         assert event["type"] == "event" and event["id"] == msg_id
-        assert event["event"]["forecast"][0]["temperature"] == 21
+        first = event["event"]["forecast"][0]
+        assert first["temperature"] == 21
+        if kind == "hourly":
+            assert first["naver_hourly_times"] == {
+                "ha_updated_at": midnight.isoformat(), "naver_updated_at": source_time,
+            }
+        else:
+            assert "naver_hourly_times" not in first
 
     coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
     with patch.object(NWeatherAPI, "update", update):
+        original = coordinator.data
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert coordinator.data == original
+        messages = {}
+        for _ in range(2):
+            event = await client.receive_json(timeout=2)
+            assert event["type"] == "event"
+            messages[event["id"]] = event["event"]["forecast"][0]
+        assert messages[1]["temperature"] == messages[2]["temperature"] == 21
+        assert messages[1]["naver_hourly_times"] == {
+            "ha_updated_at": "2030-01-01T00:00:01+00:00", "naver_updated_at": source_time,
+        }
+        assert "naver_hourly_times" not in messages[2]
+
         temperature = 24
         await coordinator.async_refresh()
         await hass.async_block_till_done()

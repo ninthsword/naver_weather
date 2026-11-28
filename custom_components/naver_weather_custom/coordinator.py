@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from time import monotonic, time
 from typing import cast
 
@@ -12,8 +12,9 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api_nweather import NWeatherAPI
-from .const import BRAND, DOMAIN
+from .api_nweather import EmptyWeatherResponse, NWeatherAPI, has_usable_weather
+from .const import BRAND, DOMAIN, NOW_TEMP, NOW_WEATHER, LocationMethod
+from .query_area import is_strict_ancestor_query
 
 UPDATE_INTERVAL = timedelta(minutes=10)
 FETCH_GAP = 30.0
@@ -69,24 +70,16 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
         self._first_refresh = True
         self._fetch_shutdown = False
         self.last_good_refresh: float | None = None
+        self.last_location_method: LocationMethod | None = None
+        self._last_good_at: float | None = None
+        self._retaining_data = False
         self._store: Store[dict[str, object]] = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
         )
 
     async def _async_update_data(self) -> dict[str, object]:
         """Refresh the API payload and expose it to all subscribed entities."""
-        if self.api.location_entity is not None and self.api.area is None:
-            # The phone's location sensor has no Locality yet (usually just after HA starts):
-            # keep the recent payload and ask again at the next refresh instead of failing.
-            if self.data is not None and self.has_recent_data:
-                self.logger.debug("Location of %s not known yet; keeping the current data",
-                                  self.api.location_entity)
-                return self.data
-            # As for a failed fetch: HA writes states only when success changes, so tell
-            # entities once the last good payload has expired.
-            if not self.has_recent_data:
-                self.async_update_listeners()
-            raise UpdateFailed("위치 센서의 위치 정보를 기다리는 중입니다.")
+        self.update_interval = UPDATE_INTERVAL
         fetch: _FetchState | None = self.hass.data.get(f"{DOMAIN}_fetch")
         if fetch is None:
             fetch = self.hass.data[f"{DOMAIN}_fetch"] = _FetchState()
@@ -106,27 +99,75 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                         and monotonic() < fetch.last_end + FETCH_GAP
                     ):
                         continue
+                    area = alternate = None
+                    method = LocationMethod.FIXED_AREA
+                    if self.api.location_entity is not None:
+                        selection = await self.api.async_select_area()
+                        if self._fetch_shutdown:
+                            return self.data
+                        if selection is None:
+                            if self.data is not None and self.has_recent_data:
+                                self.logger.debug(
+                                    "위치 센서의 위치 정보를 기다리는 동안 현재 데이터를 유지합니다.",
+                                )
+                                self._retaining_data = True
+                                return self.data
+                            raise UpdateFailed("위치 센서의 위치 정보를 기다리는 중입니다.")
+                        area, method, alternate = selection
+                        if (
+                            self.data is not None
+                            and self.has_recent_data
+                            and is_strict_ancestor_query(area, self.api.result_area)
+                        ):
+                            self._retaining_data = True
+                            return self.data
+                    fetch_started = monotonic()
                     try:
-                        await self.api.update()
+                        if area is None:
+                            await self.api.update()
+                        else:
+                            await self.api.update(area)
+                    except EmptyWeatherResponse:
+                        if alternate is None:
+                            raise
+                        if self._fetch_shutdown:
+                            return self.data
+                        if (
+                            area == self.api.result_area
+                            and self.data is not None
+                            and self.has_recent_data
+                            and is_strict_ancestor_query(alternate, area)
+                        ):
+                            raise
+                        await self.api.update(alternate)
+                        method = LocationMethod.SENSOR_ADDRESS
                     finally:
                         fetch.last_end = monotonic()
                         self._first_refresh = False
                     break
         except Exception:
+            self._retaining_data = True
             # HA notifies entities only on the first of consecutive failures;
             # tell them once the last good payload has expired.
             if not self.has_recent_data:
                 self.async_update_listeners()
             raise
         self.last_good_refresh = monotonic()
+        self.last_location_method = method
+        self._last_good_at = time()
+        self._retaining_data = False
         payload = cast(dict[str, object], _encode({
-            "saved_at": time(),
+            "saved_at": self._last_good_at,
+            "location_method": method.value,
             "result": self.api.result,
             "forecast": self.api.forecast,
             "forecast_hour": self.api.forecast_hour,
             "weathertype": self.api.weathertype,
         }))
         self._store.async_delay_save(lambda: payload, 1)
+        # HA rounds the scheduling clock down to a whole second.
+        remaining = UPDATE_INTERVAL.total_seconds() - (monotonic() - fetch_started)
+        self.update_interval = timedelta(seconds=max(remaining, 0.0) + 1)
         return self.api.result
 
     async def async_shutdown(self) -> None:
@@ -145,12 +186,13 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
     async def _async_restore_recent(self) -> bool:
         """Load the last good payload saved before a restart if it is recent enough."""
         try:
-            stored = _decode(await self._store.async_load())
+            stored = await self._store.async_load()
             if not isinstance(stored, dict):
                 return False
-            age = time() - float(stored["saved_at"])
-            result, forecast = stored["result"], stored["forecast"]
-            forecast_hour, weathertype = stored["forecast_hour"], stored["weathertype"]
+            saved_at = float(cast(float | str, stored["saved_at"]))
+            age = time() - saved_at
+            result, forecast = _decode(stored["result"]), _decode(stored["forecast"])
+            forecast_hour, weathertype = _decode(stored["forecast_hour"]), stored["weathertype"]
         except (KeyError, TypeError, ValueError):
             return False
         if not (
@@ -159,13 +201,34 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
             and isinstance(forecast, list)
             and isinstance(forecast_hour, list)
             and (weathertype is None or isinstance(weathertype, str))
+            and has_usable_weather(
+                result.get(NOW_TEMP[0]), result.get(NOW_WEATHER[0]), weathertype, forecast, forecast_hour
+            )
         ):
             return False
         self.api.result, self.api.forecast = result, forecast
         self.api.forecast_hour, self.api.weathertype = forecast_hour, weathertype
         self.last_good_refresh = monotonic() - age
+        try:
+            self.last_location_method = LocationMethod(stored.get("location_method"))
+        except ValueError:
+            self.last_location_method = None
+        self._last_good_at = saved_at
+        self._retaining_data = True
         self.data = result
         return True
+
+    @property
+    def last_good_at(self) -> float | None:
+        """Return the wall-clock timestamp of the current successful payload."""
+        return self._last_good_at
+
+    @property
+    def retained_weather_updated_at(self) -> datetime | None:
+        """Return the last real refresh time while its recent payload is retained."""
+        if self._retaining_data and self._last_good_at is not None and self.has_recent_data:
+            return datetime.fromtimestamp(self._last_good_at, timezone.utc)
+        return None
 
     @property
     def has_recent_data(self) -> bool:
