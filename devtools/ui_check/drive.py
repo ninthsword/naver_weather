@@ -23,10 +23,11 @@ from playwright.sync_api import (
 )
 
 USER, PASSWORD = "verifier", "synthetic-pass-123"
-AREA = "검증동"
-SECOND_AREA = "검증2동"
+AREA = "서울특별시 중구 명동"
+SECOND_AREA = "서울특별시 중구 소공동"
 COMPANION_SENSOR = "sensor.synthetic_companion_location"
 COMPANION_ADDRESS = {"Locality": "서울특별시", "Sub Locality": "중구"}
+MOVED_ADDRESS = {"Locality": "서울특별시", "Sub Locality": "종로구"}
 DEVICE = f"Naver Weather Custom {AREA} 날씨"
 SENSORS = ("현재온도", "미세먼지", "자외선등급")
 UNRELATED_ROW = "강수확률"  # visible in the entity list until the search filters it out
@@ -521,7 +522,7 @@ def verify_hourly_page(page: Page, current: Locator, hourly: Locator,
         and box["y"] + box["height"] <= grid["y"] + grid["height"]
     ):
         raise StepError("hourly page 2 label is outside the hourly grid")
-    see(current.get_by_text("검증2동 · 검증시 검증2동", exact=True), SECOND_AREA, "hourly page 2")
+    see(current.get_by_text(f"{SECOND_AREA} · 검증시 검증2동", exact=True), SECOND_AREA, "hourly page 2")
 
 
 def verify_daily(page: Page, daily: Locator, start_date: date, second_entity: str) -> None:
@@ -568,7 +569,7 @@ def verify_cards(page: Page, width: int, shots: Shots, start_date: date, second_
     if phone:
         verify_clip(card_a)
     verify_switched(current, hourly, "card A after mouse swipe")
-    see(current.get_by_text("검증2동 · 검증시 검증2동", exact=True), SECOND_AREA, "card A")
+    see(current.get_by_text(f"{SECOND_AREA} · 검증시 검증2동", exact=True), SECOND_AREA, "card A")
     # HA's more-info dialog heads every entity of the integration with its device name.
     more_info = page.locator("ha-more-info-dialog")
     dialog = more_info.get_by_text(re.compile("Naver Weather Custom"))
@@ -791,12 +792,12 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
     page.evaluate(
         """async ([sensor, address, id]) => {
             const hass = document.querySelector("home-assistant").hass;
-            await hass.callApi("POST", `states/${sensor}`, {state: "서울특별시 중구", attributes: address});
+            await hass.callApi("POST", `states/${sensor}`, {state: "서울특별시 종로구", attributes: address});
             await hass.callApi("POST", "services/homeassistant/update_entity", {entity_id: id});
         }""",
-        [COMPANION_SENSOR, COMPANION_ADDRESS, entity_id],
+        [COMPANION_SENSOR, MOVED_ADDRESS, entity_id],
     )
-    verify_location("서울특별시 중구", "35", "27.0°")
+    verify_location("서울특별시 종로구", "35", "27.0°")
 
     for viewport in (DESKTOP, PHONE):
         page.set_viewport_size(viewport)
@@ -821,7 +822,7 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
     set_retained_weather(page, entity_id, None)
     for card in (combined, forecast_only):
         expect(card.locator(".retained-refresh")).to_have_count(0, timeout=WAIT_MS)
-    print(f"Current-location cards: 중구 소공동 → 서울특별시 중구; Seoul status '{retained_label}' in both modes.")
+    print(f"Current-location cards: 중구 소공동 → 서울특별시 종로구; Seoul status '{retained_label}' in both modes.")
 
 
 def card_steps(page: Page, browser: Browser, base: str, shots: Shots, errors: list[str]) -> None:

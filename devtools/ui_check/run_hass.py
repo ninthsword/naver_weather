@@ -26,7 +26,6 @@ from custom_components.naver_weather_custom.api_nweather import (  # noqa: E402
     NWeatherAPI,
 )
 from custom_components.naver_weather_custom.const import (  # noqa: E402
-    BSE_URL,
     CAI_GRADE,
     CO_GRADE,
     CONDITION,
@@ -60,6 +59,7 @@ from custom_components.naver_weather_custom.const import (  # noqa: E402
     WIND_DIR,
     WIND_SPEED,
 )
+from custom_components.naver_weather_custom.query_area import search_url  # noqa: E402
 
 _REAL_UPDATE = NWeatherAPI.update
 
@@ -69,9 +69,9 @@ def _location_session() -> Mock:
     pages = {}
     for query, title, temp, dust in (
         ("서울특별시 중구 소공동", "중구 소공동", 21, 24),
-        ("서울특별시 중구", "서울특별시 중구", 26, 35),
+        ("서울특별시 종로구", "서울특별시 종로구", 26, 35),
     ):
-        pages[BSE_URL.format(f"{query} 날씨")] = f"""
+        pages[search_url(query, "날씨")] = f"""
           <div class="title_area _area_panel"><h2 class="title">{title}</h2></div>
           <div class="temperature_text">{temp}°</div>
           <div class="weather_info"><div><div><div class="weather_graphic">
@@ -84,12 +84,12 @@ def _location_session() -> Mock:
             </dl></li>
           </ul></div></div>
         """
-        pages[BSE_URL.format(f"{query} 미세먼지")] = (
+        pages[search_url(query, "미세먼지")] = (
             '<div class="state_info"><div class="grade"><div class="text_box">'
             f'<span class="num">{dust}</span></div></div></div>'
         )
 
-    return Mock(get=AsyncMock(side_effect=lambda url, **_: Mock(text=AsyncMock(return_value=pages[url]))))
+    return Mock(get=AsyncMock(side_effect=lambda url, **_: Mock(status=200, text=AsyncMock(return_value=pages[url]))))
 
 
 async def _synthetic_update(api: NWeatherAPI, area: str | None = None) -> None:
@@ -99,7 +99,7 @@ async def _synthetic_update(api: NWeatherAPI, area: str | None = None) -> None:
         return
     now = datetime.now(KST).replace(minute=0, second=0, microsecond=0)
     published = now.isoformat()
-    second = "검증2동" in (api.area or "")
+    second = "소공동" in (api.area or "")
     offset = 50 if second else 0
     api.weathertype = "wt1"
     api.result = {
