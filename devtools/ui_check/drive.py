@@ -395,6 +395,20 @@ def box(locator: Locator, what: str) -> FloatRect:
     return rect
 
 
+def settled_height(page: Page, locator: Locator, what: str) -> float:
+    """Return the height once it reads the same for 300 ms; a viewport change relays out late."""
+    deadline = time.monotonic() + WAIT_MS / 1000
+    last, since = box(locator, what)["height"], time.monotonic()
+    while time.monotonic() - since < 0.3:
+        if time.monotonic() > deadline:
+            raise StepError(f"{what}: height did not settle (last {last:.1f} px)")
+        page.wait_for_timeout(50)
+        height = box(locator, what)["height"]
+        if height != last:
+            last, since = height, time.monotonic()
+    return last
+
+
 def paused_drag(page: Page, surface: Locator, moved: Locator, screen: str,
                 hold: Callable[[], None] | None = None) -> None:
     """Press, move 100 px left in steps, check that `moved` followed the mouse, then release."""
@@ -811,7 +825,7 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
         page.set_viewport_size(viewport)
         for index, card in enumerate((combined, forecast_only)):
             expect(card.locator(".retained-refresh")).to_have_count(0)
-            heights[viewport["width"], index] = box(card, "current-location card")["height"]
+            heights[viewport["width"], index] = settled_height(page, card, "current-location card")
         shots.card(combined, f"current-location-normal-{viewport['width']}")
 
     now = datetime.now(SEOUL)
@@ -832,7 +846,7 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
             assert label_box["x"] + label_box["width"] <= trigger_box["x"], (label_box, trigger_box)
             assert abs(label_box["y"] + label_box["height"] / 2 - trigger_box["y"] - trigger_box["height"] / 2) <= 2, (
                 label_box, trigger_box)
-            height = box(card, "current-location card")["height"]
+            height = settled_height(page, card, "current-location card")
             assert abs(height - heights[viewport["width"], index]) <= 0.5, (viewport, index, height, heights)
         shots.card(combined, f"current-location-retained-{viewport['width']}")
 
