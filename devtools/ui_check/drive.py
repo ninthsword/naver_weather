@@ -15,6 +15,7 @@ from playwright.sync_api import (
     CDPSession,
     ConsoleMessage,
     Error,
+    FloatRect,
     Locator,
     Page,
     ViewportSize,
@@ -386,6 +387,12 @@ def translate_x(locator: Locator) -> float:
 
 def box_width(locator: Locator) -> float:
     return float(locator.evaluate("(node) => node.getBoundingClientRect().width"))
+
+
+def box(locator: Locator, what: str) -> FloatRect:
+    rect = locator.bounding_box()
+    assert rect is not None, f"{what} has no box"
+    return rect
 
 
 def paused_drag(page: Page, surface: Locator, moved: Locator, screen: str,
@@ -799,10 +806,12 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
     )
     verify_location("서울특별시 종로구", "35", "27.0°")
 
+    heights: dict[tuple[int, int], float] = {}  # (viewport width, card index) -> height
     for viewport in (DESKTOP, PHONE):
         page.set_viewport_size(viewport)
-        for card in (combined, forecast_only):
+        for index, card in enumerate((combined, forecast_only)):
             expect(card.locator(".retained-refresh")).to_have_count(0)
+            heights[viewport["width"], index] = box(card, "current-location card")["height"]
         shots.card(combined, f"current-location-normal-{viewport['width']}")
 
     now = datetime.now(SEOUL)
@@ -813,10 +822,18 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
     set_retained_weather(page, entity_id, retained_at.isoformat())
     for viewport in (PHONE, DESKTOP):
         page.set_viewport_size(viewport)
-        for card in (combined, forecast_only):
-            label = card.locator(".retained-refresh")
+        for index, card in enumerate((combined, forecast_only)):
+            label = card.locator(".hourly-basis-footer .retained-refresh")
             expect(label).to_have_text(retained_label, timeout=WAIT_MS)
             expect(label).to_be_visible()
+            # Bottom-left, on the row of the bottom-right timing button, so the card keeps its height.
+            label_box = box(label, "retained label")
+            trigger_box = box(card.locator(".hourly-basis-trigger"), "timing button")
+            assert label_box["x"] + label_box["width"] <= trigger_box["x"], (label_box, trigger_box)
+            assert abs(label_box["y"] + label_box["height"] / 2 - trigger_box["y"] - trigger_box["height"] / 2) <= 2, (
+                label_box, trigger_box)
+            height = box(card, "current-location card")["height"]
+            assert abs(height - heights[viewport["width"], index]) <= 0.5, (viewport, index, height, heights)
         shots.card(combined, f"current-location-retained-{viewport['width']}")
 
     set_retained_weather(page, entity_id, None)
