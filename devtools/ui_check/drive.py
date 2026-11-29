@@ -15,6 +15,7 @@ from playwright.sync_api import (
     CDPSession,
     ConsoleMessage,
     Error,
+    FloatRect,
     Locator,
     Page,
     ViewportSize,
@@ -388,6 +389,30 @@ def box_width(locator: Locator) -> float:
     return float(locator.evaluate("(node) => node.getBoundingClientRect().width"))
 
 
+def box(page: Page, locator: Locator, what: str) -> FloatRect:
+    """Return the box, waiting through a render that briefly detaches the element."""
+    deadline = time.monotonic() + WAIT_MS / 1000
+    while (rect := locator.bounding_box()) is None:
+        if time.monotonic() > deadline:
+            raise StepError(f"{what} has no box")
+        page.wait_for_timeout(50)
+    return rect
+
+
+def settled_height(page: Page, locator: Locator, what: str) -> float:
+    """Return the height once it reads the same for 300 ms; a viewport change relays out late."""
+    deadline = time.monotonic() + WAIT_MS / 1000
+    last, since = box(page, locator, what)["height"], time.monotonic()
+    while time.monotonic() - since < 0.3:
+        if time.monotonic() > deadline:
+            raise StepError(f"{what}: height did not settle (last {last:.1f} px)")
+        page.wait_for_timeout(50)
+        height = box(page, locator, what)["height"]
+        if height != last:
+            last, since = height, time.monotonic()
+    return last
+
+
 def paused_drag(page: Page, surface: Locator, moved: Locator, screen: str,
                 hold: Callable[[], None] | None = None) -> None:
     """Press, move 100 px left in steps, check that `moved` followed the mouse, then release."""
@@ -706,6 +731,8 @@ def verify_touch(browser: Browser, base: str, shots: Shots, errors: list[str]) -
 
 
 def add_current_location(page: Page) -> str:
+    # A fresh context reaches here right after login, before the frontend has its hass object.
+    page.wait_for_function('() => document.querySelector("home-assistant")?.hass?.callApi', timeout=WAIT_MS)
     page.evaluate(
         """async ([sensor, address]) => {
             const hass = document.querySelector("home-assistant").hass;
@@ -799,10 +826,12 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
     )
     verify_location("서울특별시 종로구", "35", "27.0°")
 
+    heights: dict[tuple[int, int], float] = {}  # (viewport width, card index) -> height
     for viewport in (DESKTOP, PHONE):
         page.set_viewport_size(viewport)
-        for card in (combined, forecast_only):
+        for index, card in enumerate((combined, forecast_only)):
             expect(card.locator(".retained-refresh")).to_have_count(0)
+            heights[viewport["width"], index] = settled_height(page, card, "current-location card")
         shots.card(combined, f"current-location-normal-{viewport['width']}")
 
     now = datetime.now(SEOUL)
@@ -813,10 +842,18 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
     set_retained_weather(page, entity_id, retained_at.isoformat())
     for viewport in (PHONE, DESKTOP):
         page.set_viewport_size(viewport)
-        for card in (combined, forecast_only):
-            label = card.locator(".retained-refresh")
+        for index, card in enumerate((combined, forecast_only)):
+            label = card.locator(".hourly-basis-footer .retained-refresh")
             expect(label).to_have_text(retained_label, timeout=WAIT_MS)
+            # Bottom-left, on the row of the bottom-right timing button, so the card keeps its height.
+            height = settled_height(page, card, "current-location card")
+            assert abs(height - heights[viewport["width"], index]) <= 0.5, (viewport, index, height, heights)
             expect(label).to_be_visible()
+            label_box = box(page, label, "retained label")
+            trigger_box = box(page, card.locator(".hourly-basis-trigger"), "timing button")
+            assert label_box["x"] + label_box["width"] <= trigger_box["x"], (label_box, trigger_box)
+            assert abs(label_box["y"] + label_box["height"] / 2 - trigger_box["y"] - trigger_box["height"] / 2) <= 2, (
+                label_box, trigger_box)
         shots.card(combined, f"current-location-retained-{viewport['width']}")
 
     set_retained_weather(page, entity_id, None)

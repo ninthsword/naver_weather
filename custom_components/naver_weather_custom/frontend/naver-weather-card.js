@@ -41,12 +41,12 @@ const STYLE = `
     overflow-wrap: anywhere;
   }
   .retained-refresh {
-    display: block;
-    font-size: 12px;
+    margin-inline-end: auto;
+    padding: 0 4px;
+    font-size: 11px;
     line-height: 1.4;
     color: var(--secondary-text-color);
-    text-align: center;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
   }
   .location-buttons, .chip-row, .dots {
     display: flex;
@@ -78,7 +78,8 @@ const STYLE = `
   .dot { display: grid; place-items: center; width: 22px; height: 22px; }
   .dot-mark { width: 7px; height: 7px; border-radius: 50%; background: var(--secondary-text-color); opacity: .5; }
   .active-dot { background: var(--primary-color); opacity: 1; }
-  .hourly-basis-footer:not([hidden]) { display: flex; justify-content: flex-end; }
+  .hourly-basis-footer:not([hidden]) { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .hourly-basis-trigger[hidden] { display: none; }
   .hourly-basis-trigger, .hourly-basis-close {
     display: inline-flex;
     align-items: center;
@@ -297,13 +298,26 @@ function hourlyBasis() {
 
   return {
     footer,
-    update(rows) {
+    // `retained` is the bottom-left "최근 정상 갱신" text with its ISO time, or null. Sharing the
+    // footer row with the trigger keeps the card height unchanged when the text comes and goes.
+    update(rows, retained = null) {
+      if (retained) {
+        let time = footer.querySelector(".retained-refresh");
+        if (!time) {
+          time = element("time", "retained-refresh");
+          footer.prepend(time);
+        }
+        time.textContent = retained.text;
+        time.dateTime = retained.dateTime;
+      } else {
+        footer.querySelector(".retained-refresh")?.remove();
+      }
+      trigger.hidden = !rows;
+      footer.hidden = !rows && !retained;
       if (!rows) {
         dismiss();
-        footer.hidden = true;
         return;
       }
-      footer.hidden = false;
       const times = rows[0]?.naver_hourly_times;
       for (const { key, reading } of fields) {
         const value = times?.[key];
@@ -952,14 +966,11 @@ class NaverWeatherCard extends HTMLElement {
     }
     const location = element("div", "location-row");
     location.append(element("div", "location-label", label));
+    let retained = null;
     if (current === "ready") {
       const updatedAt = this.#weather?.attributes.retained_weather_updated_at;
-      const retained = model.retainedRefreshText(updatedAt, now, zone);
-      if (retained) {
-        const time = element("time", "retained-refresh", retained);
-        time.dateTime = updatedAt;
-        location.append(time);
-      }
+      const text = model.retainedRefreshText(updatedAt, now, zone);
+      if (text) retained = { text, dateTime: updatedAt };
     }
     if (swipe) location.append(dots(entities.length, selected, "지역", (index) => this.#slideLocation(index)));
     const section = showCurrent ? element("section", "section current-section") : location;
@@ -985,7 +996,7 @@ class NaverWeatherCard extends HTMLElement {
     }
     content.append(slide);
     this.#content.replaceChildren(content);
-    this.#hourlyBasis.update(hourlyRows);
+    this.#hourlyBasis.update(hourlyRows, retained);
     this.#holdHeight(showCurrent ? [current, ...forecastStates] : forecastStates);
   }
 
