@@ -389,21 +389,25 @@ def box_width(locator: Locator) -> float:
     return float(locator.evaluate("(node) => node.getBoundingClientRect().width"))
 
 
-def box(locator: Locator, what: str) -> FloatRect:
-    rect = locator.bounding_box()
-    assert rect is not None, f"{what} has no box"
+def box(page: Page, locator: Locator, what: str) -> FloatRect:
+    """Return the box, waiting through a render that briefly detaches the element."""
+    deadline = time.monotonic() + WAIT_MS / 1000
+    while (rect := locator.bounding_box()) is None:
+        if time.monotonic() > deadline:
+            raise StepError(f"{what} has no box")
+        page.wait_for_timeout(50)
     return rect
 
 
 def settled_height(page: Page, locator: Locator, what: str) -> float:
     """Return the height once it reads the same for 300 ms; a viewport change relays out late."""
     deadline = time.monotonic() + WAIT_MS / 1000
-    last, since = box(locator, what)["height"], time.monotonic()
+    last, since = box(page, locator, what)["height"], time.monotonic()
     while time.monotonic() - since < 0.3:
         if time.monotonic() > deadline:
             raise StepError(f"{what}: height did not settle (last {last:.1f} px)")
         page.wait_for_timeout(50)
-        height = box(locator, what)["height"]
+        height = box(page, locator, what)["height"]
         if height != last:
             last, since = height, time.monotonic()
     return last
@@ -839,15 +843,15 @@ def verify_current_location(page: Page, base: str, shots: Shots, common: dict[st
         for index, card in enumerate((combined, forecast_only)):
             label = card.locator(".hourly-basis-footer .retained-refresh")
             expect(label).to_have_text(retained_label, timeout=WAIT_MS)
-            expect(label).to_be_visible()
             # Bottom-left, on the row of the bottom-right timing button, so the card keeps its height.
-            label_box = box(label, "retained label")
-            trigger_box = box(card.locator(".hourly-basis-trigger"), "timing button")
+            height = settled_height(page, card, "current-location card")
+            assert abs(height - heights[viewport["width"], index]) <= 0.5, (viewport, index, height, heights)
+            expect(label).to_be_visible()
+            label_box = box(page, label, "retained label")
+            trigger_box = box(page, card.locator(".hourly-basis-trigger"), "timing button")
             assert label_box["x"] + label_box["width"] <= trigger_box["x"], (label_box, trigger_box)
             assert abs(label_box["y"] + label_box["height"] / 2 - trigger_box["y"] - trigger_box["height"] / 2) <= 2, (
                 label_box, trigger_box)
-            height = settled_height(page, card, "current-location card")
-            assert abs(height - heights[viewport["width"], index]) <= 0.5, (viewport, index, height, heights)
         shots.card(combined, f"current-location-retained-{viewport['width']}")
 
     set_retained_weather(page, entity_id, None)
