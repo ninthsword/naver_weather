@@ -731,6 +731,8 @@ def verify_touch(browser: Browser, base: str, shots: Shots, errors: list[str]) -
 
 
 def add_current_location(page: Page) -> str:
+    # A fresh context reaches here right after login, before the frontend has its hass object.
+    page.wait_for_function('() => document.querySelector("home-assistant")?.hass?.callApi', timeout=WAIT_MS)
     page.evaluate(
         """async ([sensor, address]) => {
             const hass = document.querySelector("home-assistant").hass;
