@@ -45,7 +45,8 @@ _DETAIL_START = re.compile(
     r"(?:[+-]?\d|산\s*\d|\S+(?:대로|로|길|아파트)(?:\s|$)|"
     r"\S+@\S+|(?:전화|연락처|위도|경도|상세주소)\b|[&#?])"
 )
-_LEGAL_DONG = re.compile(r"^[가-힣][가-힣0-9·]{0,11}(동|가|읍|면|리)$")
+# A number before 동 is an apartment building, never a legal dong.
+_LEGAL_DONG = re.compile(r"^(?:[가-힣]{1,10}(?:동|읍|면|리)|[가-힣]{1,10}[0-9]{1,2}가)$")
 _ORIGIN_AUTHORITY = re.compile(
     r"(?:(?P<literal>\[(?P<ipv6>[0-9a-fA-F:.]+)(?:%25[a-zA-Z0-9_.~-]+)?\])"
     r"|[^:\[\]]+)(?::[0-9]+)?"
@@ -144,6 +145,9 @@ class AreaCatalog:
         if area is not None and area != parent:
             return area
         legal_parent = coordinate_area.rpartition(" ")[0] if coordinate_area else parent
+        if legal_parent:
+            # Send the catalog's own parent label, never alias text.
+            legal_parent = self._lookup(tuple(legal_parent.split()), exact=True)
         if legal_parent and isinstance(sub_locality, str):
             name = normalize("NFKC", sub_locality).strip()
             if _LEGAL_DONG.fullmatch(name):
@@ -154,7 +158,7 @@ class AreaCatalog:
         """Verify a current-location query, including the legal-dong form."""
         value = normalize("NFKC", query).strip().removesuffix(f" {DEFAULT_AREA}")
         parent, _, name = value.rpartition(" ")
-        if _LEGAL_DONG.fullmatch(name) and self._lookup(tuple(parent.split(" ")), exact=True):
+        if _LEGAL_DONG.fullmatch(name) and self._lookup(tuple(parent.split(" ")), exact=True) == parent:
             return value
         area = self._lookup(_words(value), exact=True)
         return area if area is not None and " " in area else None

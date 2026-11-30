@@ -308,3 +308,61 @@ async def test_queued_refresh_does_not_fetch_after_entry_unload(hass, clock, mon
         record.levelno > logging.DEBUG and record.name.startswith("custom_components.naver_weather_custom")
         for record in caplog.records
     )
+
+
+async def test_older_failed_refresh_keeps_a_newer_committed_payload_fresh(hass, clock, monkeypatch):
+    location_sensor = "sensor.synthetic_location"
+    first_area, second_area = "서울특별시 중구 명동", "서울특별시 중구 소공동"
+    hass.states.async_set(location_sensor, "synthetic", {"Location": [0.5, 0.5]})
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
+    entry.add_to_hass(hass)
+    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+    current = {"area": first_area}
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: current["area"])
+    outcomes = iter(["ok", "empty", "ok", "fail"])
+    queried: list[str | None] = []
+    sleeping, release = asyncio.Event(), asyncio.Event()
+    block_next = False
+
+    async def update(api, area=None, coordinate_area=None):
+        nonlocal block_next
+        queried.append(coordinate_area)
+        outcome = next(outcomes)
+        if outcome == "empty":
+            block_next = True
+            raise api_module.EmptyWeatherResponse("synthetic empty page")
+        if outcome == "fail":
+            raise UpdateFailed("synthetic refresh failure")
+        api.result = {"NowTemp": "21.5"}
+
+    async def sleep(delay):
+        nonlocal block_next
+        wake = clock.now + delay
+        clock.waits.append(delay)
+        if block_next:
+            block_next = False
+            sleeping.set()
+            await asyncio.wait_for(release.wait(), 2)
+        clock.now = max(wake, clock.now)
+
+    monkeypatch.setattr(NWeatherAPI, "update", update)
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", sleep)
+    # Call the refresh directly: HA's debouncer lock would otherwise serialize the two.
+    await coordinator._async_update_data()
+    assert coordinator.coordinate_area == first_area
+
+    older = asyncio.create_task(coordinator._async_update_data())
+    await asyncio.wait_for(sleeping.wait(), 2)
+    current["area"] = second_area
+    await asyncio.wait_for(coordinator._async_update_data(), 2)
+    assert coordinator.coordinate_area == second_area
+    committed_interval = coordinator.update_interval
+    release.set()
+    with pytest.raises(UpdateFailed, match="synthetic refresh failure"):
+        await asyncio.wait_for(older, 2)
+
+    assert queried == [first_area, first_area, second_area, first_area]
+    assert coordinator.coordinate_area == second_area
+    assert coordinator.has_recent_data
+    assert coordinator.retained_weather_updated_at is None
+    assert coordinator.update_interval == committed_interval != coordinator_module._LOCATION_RETRY_INTERVAL

@@ -29,6 +29,7 @@ from .const import (
     DEVICE_REG,
     DEVICE_UNREG,
     DEVICE_UPDATE,
+    DOMAIN,
     FEEL_TEMP,
     LOCATION,
     MAX_TEMP,
@@ -655,9 +656,9 @@ class NWeatherAPI:
         self.count = count
         self.result = {}
         self.result_area: str | None = None
+        self.result_coordinate_area: str | None = None
         self._catalog: AreaCatalog | None = None
         self.on_catalog_recovered: Callable[[AreaCatalog], None] | None = None
-        self._last_location_area: str | None = None
         self.weather_entity: NWeatherMain | None = None
         self.forecast = []
         self.forecast_hour = []
@@ -667,6 +668,16 @@ class NWeatherAPI:
         self.brand = BRAND.lower()
         self.brand_name = BRAND
         self.unique = {}
+
+    @property
+    def _last_location_area(self) -> str | None:
+        """Return this entry's last address of the Core run, kept across setup retries."""
+        return self.hass.data.get(DOMAIN, {}).get("remembered_areas", {}).get(self.entry.entry_id)
+
+    @_last_location_area.setter
+    def _last_location_area(self, area: str) -> None:
+        domain_data = self.hass.data.setdefault(DOMAIN, {})
+        domain_data.setdefault("remembered_areas", {})[self.entry.entry_id] = area
 
     @property
     def logger(self):
@@ -914,11 +925,13 @@ class NWeatherAPI:
         finally:
             response.release()
 
-    async def update(self, area: str | None = None):
+    async def update(self, area: str | None = None, coordinate_area: str | None = None):
         """Fetch weather and air data for a single selected area."""
         if area is None:
             selection = await self.async_select_area()
             area = selection[0] if selection is not None else None
+            if selection is not None and selection[1] is LocationMethod.COORDINATE_BOUNDARY:
+                coordinate_area = selection[0].removesuffix(f" {DEFAULT_AREA}")
             catalog = self._catalog
         else:
             catalog = await self.async_prepare_areas()
@@ -997,7 +1010,8 @@ class NWeatherAPI:
             # 습도
             previous_humidity = (
                 self.result.get(NOW_HUMI[0])
-                if self.location_entity is None or self.result_area == area
+                if self.location_entity is None
+                or (self.result_area == area and self.result_coordinate_area == coordinate_area)
                 else None
             )
             Humidity      = retain_previous_humidity(
@@ -1294,6 +1308,7 @@ class NWeatherAPI:
                 "airOfferInfoUpdate": offerInfo
             }
             self.result_area = area
+            self.result_coordinate_area = coordinate_area
 
             _LOGGER.debug("네이버 날씨와 대기질 정보를 갱신했습니다.")
 

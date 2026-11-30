@@ -1223,7 +1223,7 @@ class LocationForecastContractTest(unittest.TestCase):
             ("서울특별시 중구", "소공동", coordinate_area, "서울특별시 중구 소공동"),
             ("서울특별시", " 응암동 ", coordinate_area, "서울특별시 은평구 응암동"),
             ("서울특별시", "응암동", None, "서울특별시 응암동"),
-            ("서울특별시", " 응암７동 ", None, "서울특별시 응암7동"),
+            ("서울특별시", " 응암７동 ", None, None),
             ("서울특별시 중구", "N/A", None, "서울특별시 중구"),
             ("서울특별시", "Eungam동", None, None),
             ("서울특별시", "응암아파트", None, None),
@@ -1236,6 +1236,30 @@ class LocationForecastContractTest(unittest.TestCase):
             with self.subTest(locality=locality, sub_locality=sub_locality, coordinate=coordinate):
                 self.assertEqual(catalog.location_address(locality, sub_locality, coordinate), expected)
         self.assertEqual(catalog.sensor("서울특별시", None), "서울특별시")
+
+    def test_legal_dong_accepts_only_hangul_names_and_numbered_ga_with_canonical_parent(self):
+        catalog = area_module.public_areas()
+        coordinate_area = "서울특별시 은평구 응암2동"
+        for name in ("래미안101동", "힐스테이트1차동", "A동", "응암 동", ""):
+            with self.subTest(name=name):
+                self.assertIsNone(catalog.location_address("서울특별시", name, None))
+                self.assertIsNone(catalog.location_address("서울특별시", name, coordinate_area))
+                if name:
+                    self.assertIsNone(catalog.location_weather_area(f"서울특별시 은평구 {name}"))
+        for name in ("응암동", "을지로1가", "가산읍", "봉평면", "어리"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    catalog.location_address("서울특별시", name, coordinate_area), f"서울특별시 은평구 {name}"
+                )
+                self.assertEqual(
+                    catalog.location_weather_area(f"서울특별시 은평구 {name} 날씨"), f"서울특별시 은평구 {name}"
+                )
+        self.assertEqual(catalog.location_address("서울", "응암동", None), "서울특별시 응암동")
+        self.assertEqual(catalog.location_address("은평구", "녹번동", None), "서울특별시 은평구 녹번동")
+        self.assertEqual(catalog.location_address("서울특별시", "소공동", None), "서울특별시 중구 소공동")
+        for alias_query in ("은평구 응암동", "서울 응암동", "서울 은평구 응암동"):
+            with self.subTest(alias_query=alias_query):
+                self.assertIsNone(catalog.location_weather_area(alias_query))
 
     def test_new_entry_and_import_keep_safe_values_and_reject_unverified_input(self):
         flow = config_flow_module.ConfigFlow()
