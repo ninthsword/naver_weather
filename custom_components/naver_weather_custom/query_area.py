@@ -45,6 +45,7 @@ _DETAIL_START = re.compile(
     r"(?:[+-]?\d|산\s*\d|\S+(?:대로|로|길|아파트)(?:\s|$)|"
     r"\S+@\S+|(?:전화|연락처|위도|경도|상세주소)\b|[&#?])"
 )
+_LEGAL_DONG = re.compile(r"^[가-힣][가-힣0-9·]{0,11}(동|가|읍|면|리)$")
 _ORIGIN_AUTHORITY = re.compile(
     r"(?:(?P<literal>\[(?P<ipv6>[0-9a-fA-F:.]+)(?:%25[a-zA-Z0-9_.~-]+)?\])"
     r"|[^:\[\]]+)(?::[0-9]+)?"
@@ -134,6 +135,30 @@ class AreaCatalog:
             return self.fixed(value)
         return self._lookup(_words(value))
 
+    def location_address(
+        self, locality: object, sub_locality: object, coordinate_area: str | None
+    ) -> str | None:
+        """Choose a public address from one current-location reading."""
+        parent = self.sensor(locality, None)
+        area = self.sensor(locality, sub_locality)
+        if area is not None and area != parent:
+            return area
+        legal_parent = coordinate_area.rpartition(" ")[0] if coordinate_area else parent
+        if legal_parent and isinstance(sub_locality, str):
+            name = normalize("NFKC", sub_locality).strip()
+            if _LEGAL_DONG.fullmatch(name):
+                return f"{legal_parent} {name}"
+        return area if area is not None and " " in area else None
+
+    def location_weather_area(self, query: str) -> str | None:
+        """Verify a current-location query, including the legal-dong form."""
+        value = normalize("NFKC", query).strip().removesuffix(f" {DEFAULT_AREA}")
+        parent, _, name = value.rpartition(" ")
+        if _LEGAL_DONG.fullmatch(name) and self._lookup(tuple(parent.split(" ")), exact=True):
+            return value
+        area = self._lookup(_words(value), exact=True)
+        return area if area is not None and " " in area else None
+
     def air_label(self, query: str, selected: str) -> str | None:
         """Allow only the exact public region or a verified whole-token suffix of it."""
         label, sep, suffix = query.rpartition(" ")
@@ -172,18 +197,6 @@ def public_areas() -> AreaCatalog:
 def search_query(area: str, kind: str = DEFAULT_AREA) -> str:
     """Add a fixed query keyword to a previously verified label."""
     return kind if area == DEFAULT_AREA else f"{area} {kind}"
-
-
-def is_strict_ancestor_query(parent_query: str, child_query: str | None) -> bool:
-    """Compare the full public paths of two canonical weather queries."""
-    if child_query is None:
-        return False
-    suffix = f" {DEFAULT_AREA}"
-    parent = parent_query.removesuffix(suffix)
-    child = child_query.removesuffix(suffix)
-    parent_parts = (_CHANGWON_DONG if parent == _CHANGWON_DONG_QUERY_LABEL else parent).split()
-    child_parts = (_CHANGWON_DONG if child == _CHANGWON_DONG_QUERY_LABEL else child).split()
-    return len(parent_parts) < len(child_parts) and parent_parts == child_parts[:len(parent_parts)]
 
 
 def search_url(area: str, kind: str = DEFAULT_AREA) -> str:

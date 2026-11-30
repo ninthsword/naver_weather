@@ -717,16 +717,18 @@ class NWeatherAPI:
         return search_query(area) if area is not None else None
 
     def _named_location_area(
-        self, attributes: Mapping[str, object]
+        self, attributes: Mapping[str, object], coordinate_area: str | None = None
     ) -> tuple[str, LocationMethod] | None:
         catalog = self._catalog
         if catalog is not None:
-            area = catalog.sensor(attributes.get("Locality"), attributes.get("Sub Locality"))
+            area = catalog.location_address(
+                attributes.get("Locality"), attributes.get("Sub Locality"), coordinate_area
+            )
             if area is not None:
                 self._last_location_area = area
                 return search_query(area), LocationMethod.SENSOR_ADDRESS
-            if self._last_location_area is not None:
-                remembered = catalog.weather_area(self._last_location_area, fixed=False)
+            if coordinate_area is None and self._last_location_area is not None:
+                remembered = catalog.location_weather_area(self._last_location_area)
                 if remembered is not None:
                     return search_query(remembered), LocationMethod.REMEMBERED_ADDRESS
         return None
@@ -739,18 +741,19 @@ class NWeatherAPI:
             area = self.area
             return (area, LocationMethod.FIXED_AREA, None) if area is not None else None
         state = self.hass.states.get(location_entity)
-        attributes = state.attributes if state else {}
-        named_area = self._named_location_area(attributes)
+        attributes = dict(state.attributes) if state else {}
         coordinates = location_coordinates(attributes.get("Location"))
+        region = None
         if coordinates is not None:
             region = await self.hass.async_add_executor_job(resolve_admin_area, *coordinates)
             region = catalog.weather_area(region, fixed=False) if region is not None else None
-            if region is not None:
-                area = search_query(region)
-                alternate = None
-                if named_area and named_area[1] == LocationMethod.SENSOR_ADDRESS and named_area[0] != area:
-                    alternate = named_area[0]
-                return area, LocationMethod.COORDINATE_BOUNDARY, alternate
+            if region is not None and " " not in region:
+                region = None
+        named_area = self._named_location_area(attributes, region)
+        if region is not None:
+            area = search_query(region)
+            alternate = named_area[0] if named_area and named_area[0] != area else None
+            return area, LocationMethod.COORDINATE_BOUNDARY, alternate
         return (*named_area, None) if named_area is not None else None
 
     @property
@@ -919,10 +922,12 @@ class NWeatherAPI:
             catalog = self._catalog
         else:
             catalog = await self.async_prepare_areas()
-        label = (
-            catalog.weather_area(area, fixed=self.location_entity is None)
-            if area is not None and catalog is not None else None
-        )
+        label = None
+        if area is not None and catalog is not None:
+            label = (
+                catalog.weather_area(area, fixed=True)
+                if self.location_entity is None else catalog.location_weather_area(area)
+            )
         if catalog is None or label is None:
             raise UpdateFailed("조회에 사용할 공개 지역을 확인할 수 없습니다.")
         try:
