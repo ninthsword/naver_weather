@@ -149,7 +149,7 @@ def _sync_fixed_metadata(hass: HomeAssistant, entry: ConfigEntry, api: API, cata
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Set up naver_weather from a config entry."""
-    hass.data.setdefault(DOMAIN, {"api": {}, "coordinators": {}})
+    hass.data.setdefault(DOMAIN, {"api": {}, "coordinators": {}, "remembered_areas": {}})
     api = API(hass, entry, len(hass.data[DOMAIN]["api"]) + 1)
     catalog = await api.async_prepare_areas()
     if api.location_entity is None:
@@ -179,3 +179,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
             if isinstance(collection, dict):
                 collection.pop(entry.entry_id, None)
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Forget the entry's remembered address; an unload or setup retry keeps it."""
+    domain_data = hass.data.get(DOMAIN)
+    if isinstance(domain_data, dict):
+        remembered = domain_data.get("remembered_areas")
+        if isinstance(remembered, dict):
+            remembered.pop(entry.entry_id, None)

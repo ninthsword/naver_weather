@@ -92,10 +92,12 @@ def _location_session() -> Mock:
     return Mock(get=AsyncMock(side_effect=lambda url, **_: Mock(status=200, text=AsyncMock(return_value=pages[url]))))
 
 
-async def _synthetic_update(api: NWeatherAPI, area: str | None = None) -> None:
+async def _synthetic_update(
+    api: NWeatherAPI, area: str | None = None, coordinate_area: str | None = None
+) -> None:
     """Leave the moving entry on the normal update path."""
     if api.location_entity is not None:
-        await _REAL_UPDATE(api, area)
+        await _REAL_UPDATE(api, area, coordinate_area)
         return
     now = datetime.now(KST).replace(minute=0, second=0, microsecond=0)
     published = now.isoformat()

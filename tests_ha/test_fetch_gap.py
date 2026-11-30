@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -10,12 +11,18 @@ from homeassistant.helpers import update_coordinator as ha_coordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.naver_weather_custom import api_nweather as api_module
 from custom_components.naver_weather_custom import coordinator as coordinator_module
 from custom_components.naver_weather_custom.api_nweather import NWeatherAPI
-from custom_components.naver_weather_custom.const import CONF_AREA, DOMAIN
+from custom_components.naver_weather_custom.const import (
+    CONF_AREA,
+    CONF_LOCATION_ENTITY,
+    DOMAIN,
+)
 from custom_components.naver_weather_custom.coordinator import (
     NWeatherDataUpdateCoordinator,
 )
+from custom_components.naver_weather_custom.query_area import search_url
 
 FETCH_GAP = 30.0
 
@@ -98,6 +105,53 @@ async def test_successful_refresh_schedules_from_fetch_start(
     assert deadline > clock.now
     assert deadline >= earliest
     assert deadline <= earliest + 1.5, "refresh deadline still includes the fetch duration"
+
+
+@pytest.mark.parametrize("use_address", [False, True], ids=["third-coordinate-attempt", "address-fallback"])
+async def test_coordinate_retries_share_fetch_gap_and_schedule_from_successful_attempt(
+    hass, clock, monkeypatch, refresh_deadlines, use_address
+):
+    location_sensor = "sensor.synthetic_location"
+    coordinate_area = "서울특별시 은평구 응암2동"
+    address_area = "서울특별시 은평구 응암동"
+    hass.states.async_set(location_sensor, "synthetic", {
+        "Location": [0.5, 0.5], "Locality": "서울특별시", "Sub Locality": "응암동",
+    })
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
+    entry.add_to_hass(hass)
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: coordinate_area)
+
+    empty = Mock(status=200, text=AsyncMock(return_value="<html></html>"))
+    weather = Mock(status=200, text=AsyncMock(return_value='<div class="temperature_text">21°</div>'))
+    empty_weather_pages = [empty] * (3 if use_address else 2)
+    pages = iter([*empty_weather_pages, weather, empty])
+    starts: list[float] = []
+
+    def get(_url, **_kwargs):
+        starts.append(clock.now)
+        clock.now += 4
+        return next(pages)
+
+    session = Mock(get=AsyncMock(side_effect=get))
+    monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
+    clock.now = 100.5
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    expected_queries = [search_url(coordinate_area)] * 3
+    if use_address:
+        expected_queries.append(search_url(address_area))
+    expected_queries.append(search_url(address_area if use_address else coordinate_area, "미세먼지"))
+    assert [call.args[0] for call in session.get.await_args_list] == expected_queries
+    assert clock.waits == ([30, 30, 30] if use_address else [30, 30])
+    assert starts[:3] == [100.5, 134.5, 168.5]
+    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    assert coordinator.last_location_method == ("sensor_address" if use_address else "coordinate_boundary")
+    assert coordinator.coordinate_area == coordinate_area
+    [deadline] = refresh_deadlines
+    success_started = starts[-2]
+    assert success_started + 600 <= deadline <= success_started + 601.5
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
 
 async def test_failed_refresh_restores_ordinary_poll_delay(hass, clock, monkeypatch, refresh_deadlines):
@@ -254,3 +308,61 @@ async def test_queued_refresh_does_not_fetch_after_entry_unload(hass, clock, mon
         record.levelno > logging.DEBUG and record.name.startswith("custom_components.naver_weather_custom")
         for record in caplog.records
     )
+
+
+async def test_older_failed_refresh_keeps_a_newer_committed_payload_fresh(hass, clock, monkeypatch):
+    location_sensor = "sensor.synthetic_location"
+    first_area, second_area = "서울특별시 중구 명동", "서울특별시 중구 소공동"
+    hass.states.async_set(location_sensor, "synthetic", {"Location": [0.5, 0.5]})
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
+    entry.add_to_hass(hass)
+    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+    current = {"area": first_area}
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: current["area"])
+    outcomes = iter(["ok", "empty", "ok", "fail"])
+    queried: list[str | None] = []
+    sleeping, release = asyncio.Event(), asyncio.Event()
+    block_next = False
+
+    async def update(api, area=None, coordinate_area=None):
+        nonlocal block_next
+        queried.append(coordinate_area)
+        outcome = next(outcomes)
+        if outcome == "empty":
+            block_next = True
+            raise api_module.EmptyWeatherResponse("synthetic empty page")
+        if outcome == "fail":
+            raise UpdateFailed("synthetic refresh failure")
+        api.result = {"NowTemp": "21.5"}
+
+    async def sleep(delay):
+        nonlocal block_next
+        wake = clock.now + delay
+        clock.waits.append(delay)
+        if block_next:
+            block_next = False
+            sleeping.set()
+            await asyncio.wait_for(release.wait(), 2)
+        clock.now = max(wake, clock.now)
+
+    monkeypatch.setattr(NWeatherAPI, "update", update)
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", sleep)
+    # Call the refresh directly: HA's debouncer lock would otherwise serialize the two.
+    await coordinator._async_update_data()
+    assert coordinator.coordinate_area == first_area
+
+    older = asyncio.create_task(coordinator._async_update_data())
+    await asyncio.wait_for(sleeping.wait(), 2)
+    current["area"] = second_area
+    await asyncio.wait_for(coordinator._async_update_data(), 2)
+    assert coordinator.coordinate_area == second_area
+    committed_interval = coordinator.update_interval
+    release.set()
+    with pytest.raises(UpdateFailed, match="synthetic refresh failure"):
+        await asyncio.wait_for(older, 2)
+
+    assert queried == [first_area, first_area, second_area, first_area]
+    assert coordinator.coordinate_area == second_area
+    assert coordinator.has_recent_data
+    assert coordinator.retained_weather_updated_at is None
+    assert coordinator.update_interval == committed_interval != coordinator_module._LOCATION_RETRY_INTERVAL

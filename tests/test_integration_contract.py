@@ -1216,6 +1216,51 @@ class LocationForecastContractTest(unittest.TestCase):
         self.assertIsNone(catalog.sensor("서울역", "명동"))
         self.assertIsNone(catalog.sensor("식별할 수 없는 좌표 12.345, 87.654", None))
 
+    def test_current_location_address_prefers_verified_child_then_legal_dong_then_parent(self):
+        catalog = area_module.public_areas()
+        coordinate_area = "서울특별시 은평구 응암2동"
+        for locality, sub_locality, coordinate, expected in (
+            ("서울특별시 중구", "소공동", coordinate_area, "서울특별시 중구 소공동"),
+            ("서울특별시", " 응암동 ", coordinate_area, "서울특별시 은평구 응암동"),
+            ("서울특별시", "응암동", None, "서울특별시 응암동"),
+            ("서울특별시", " 응암７동 ", None, None),
+            ("서울특별시 중구", "N/A", None, "서울특별시 중구"),
+            ("서울특별시", "Eungam동", None, None),
+            ("서울특별시", "응암아파트", None, None),
+            ("서울특별시", "응암동 123호", None, None),
+            ("서울특별시", "가" * 13 + "동", None, None),
+            ("서울특별시", "", None, None),
+            ("서울특별시", None, None, None),
+            ("확인되지 않은 시", "응암동", None, None),
+        ):
+            with self.subTest(locality=locality, sub_locality=sub_locality, coordinate=coordinate):
+                self.assertEqual(catalog.location_address(locality, sub_locality, coordinate), expected)
+        self.assertEqual(catalog.sensor("서울특별시", None), "서울특별시")
+
+    def test_legal_dong_accepts_only_hangul_names_and_numbered_ga_with_canonical_parent(self):
+        catalog = area_module.public_areas()
+        coordinate_area = "서울특별시 은평구 응암2동"
+        for name in ("래미안101동", "힐스테이트1차동", "A동", "응암 동", ""):
+            with self.subTest(name=name):
+                self.assertIsNone(catalog.location_address("서울특별시", name, None))
+                self.assertIsNone(catalog.location_address("서울특별시", name, coordinate_area))
+                if name:
+                    self.assertIsNone(catalog.location_weather_area(f"서울특별시 은평구 {name}"))
+        for name in ("응암동", "을지로1가", "가산읍", "봉평면", "어리"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    catalog.location_address("서울특별시", name, coordinate_area), f"서울특별시 은평구 {name}"
+                )
+                self.assertEqual(
+                    catalog.location_weather_area(f"서울특별시 은평구 {name} 날씨"), f"서울특별시 은평구 {name}"
+                )
+        self.assertEqual(catalog.location_address("서울", "응암동", None), "서울특별시 응암동")
+        self.assertEqual(catalog.location_address("은평구", "녹번동", None), "서울특별시 은평구 녹번동")
+        self.assertEqual(catalog.location_address("서울특별시", "소공동", None), "서울특별시 중구 소공동")
+        for alias_query in ("은평구 응암동", "서울 응암동", "서울 은평구 응암동"):
+            with self.subTest(alias_query=alias_query):
+                self.assertIsNone(catalog.location_weather_area(alias_query))
+
     def test_new_entry_and_import_keep_safe_values_and_reject_unverified_input(self):
         flow = config_flow_module.ConfigFlow()
         flow.hass, flow._async_current_entries = FakeHass(), list
@@ -1326,6 +1371,35 @@ class LocationForecastContractTest(unittest.TestCase):
         self.assertEqual(api.result, {})
         self.assertIsNone(api.result_area)
 
+    def test_current_location_rejects_province_only_and_unverified_explicit_queries(self):
+        api = self._location_api({"Location": [0.5, 0.5]})
+        with (
+            patch.object(api_module, "resolve_admin_area", return_value="서울특별시") as resolve,
+            patch.object(api_module, "async_get_clientsession") as get_session,
+        ):
+            for area in (
+                None, "서울특별시", "대전광역시 날씨", "확인되지않은시 응암동", "서울특별시 응암로",
+                "서울특별시 응암동 123호", "서울특별시, 응암동", "서울특별시 은평구& 응암동",
+            ):
+                with self.subTest(area=area), self.assertRaises(api_module.UpdateFailed):
+                    asyncio.run(api.update(area))
+            resolve.assert_called_once_with(0.5, 0.5)
+            get_session.assert_not_called()
+
+    def test_synchronous_area_remembers_legal_dong_with_locality_parent(self):
+        api = self._location_api({
+            "Location": [37.56360, 126.98220], "Locality": "서울특별시", "Sub Locality": "응암동",
+        })
+        with patch.object(api_module, "resolve_admin_area") as resolve:
+            self.assertEqual(api.area, "서울특별시 응암동 날씨")
+            api.hass.states.clear()
+            self.assertEqual(api.area, "서울특별시 응암동 날씨")
+            session = self._update_api(api)
+            resolve.assert_not_called()
+        self.assertEqual([request.args[0] for request in session.get.await_args_list], [
+            _search_url("서울특별시 응암동 날씨"), _search_url("서울특별시 응암동 미세먼지"),
+        ])
+
     def test_update_reads_area_once_across_both_requests_and_records_that_area(self):
         api = self._location_api({
             "Locality": "서울특별시 중구", "Sub Locality": "명동 734호 비공개시험표식",
@@ -1434,7 +1508,8 @@ class LocationForecastContractTest(unittest.TestCase):
         )
         self.assertEqual(
             [request.args[0] for request in self._update_api(api).get.await_args_list],
-            [_search_url("대전광역시 날씨"), _search_url("대전광역시 미세먼지")],
+            [_search_url("광주광역시 동구 충장동 날씨"),
+             _search_url("광주광역시 동구 충장동 미세먼지")],
         )
 
     def test_coordinate_only_entry_waits_without_advancing_fetch_gap_when_location_is_lost(self):
