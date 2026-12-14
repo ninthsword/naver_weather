@@ -389,9 +389,10 @@ Home Assistant의 **설정 → 기기 및 서비스**에서 네이버 날씨 항
 개발 환경은 Python 3.14.7, uv 0.12.5, Node.js 24를 사용합니다. 해시로 잠긴
 (hash-locked) 의존성에는 Home Assistant 2026.8.0, Beautiful Soup 4.12.3, Ruff
 0.16.4가 포함됩니다. Pyright 1.1.413은 `devtools/pyright` 아래에 격리되어 있으며,
-통합구성요소의 Python 3.11 문법 호환성은 그대로 유지됩니다. 런타임과 개발용
-Beautiful Soup 버전 고정은 Home Assistant의 공유 Python 환경에서의 호환성을 위해
-4.12.3으로 동일하게 맞춰져 있습니다.
+통합구성요소의 Python 3.11 문법 호환성은 그대로 유지됩니다. Home Assistant의 공유
+Python 환경에서 다른 통합구성요소와 함께 사용할 수 있도록 런타임에서는
+`beautifulsoup4>=4.12.3,<5`를 허용합니다. 개발 및 CI에서는 테스트를 재현할 수
+있도록 잠금 파일에 Beautiful Soup 4.12.3과 패키지 해시를 고정합니다.
 
 ```sh
 python3 -m pip install uv==0.12.5

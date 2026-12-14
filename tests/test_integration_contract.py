@@ -1576,6 +1576,25 @@ class LocationForecastContractTest(unittest.TestCase):
         self._update_api(fixed)
         self.assertEqual(fixed.result["Humidity"], "61")
 
+    def test_unexpected_refresh_failure_logs_only_exception_type(self):
+        api = self._location_api({"Locality": "부산광역시 해운대구"})
+        secret = "synthetic-private-query"
+        session = Mock(get=AsyncMock(side_effect=RuntimeError(secret)))
+        with (
+            patch.object(api_module, "async_get_clientsession", return_value=session),
+            self.assertLogs(api_module._LOGGER, level="DEBUG") as logs,
+            self.assertRaises(api_module.UpdateFailed) as caught,
+        ):
+            asyncio.run(api.update())
+        self.assertEqual(str(caught.exception), "네이버 날씨 정보를 갱신할 수 없습니다.")
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertEqual(len(logs.records), 1)
+        record = logs.records[0]
+        self.assertEqual(record.levelname, "DEBUG")
+        self.assertEqual(record.getMessage(), "네이버 날씨 갱신 중 예외가 발생했습니다: RuntimeError")
+        self.assertIsNone(record.exc_info)
+        self.assertNotIn(secret, logs.output[0])
+
     def test_failed_location_refresh_keeps_the_last_successful_result_area(self):
         api = self._location_api({"Locality": "부산광역시 해운대구"})
         previous_result = {"Humidity": "61"}
