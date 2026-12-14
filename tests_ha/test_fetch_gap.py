@@ -363,6 +363,50 @@ async def test_older_failed_refresh_keeps_a_newer_committed_payload_fresh(hass, 
 
     assert queried == [first_area, first_area, second_area, first_area]
     assert coordinator.coordinate_area == second_area
+    assert coordinator._failed_coordinate_area is None
     assert coordinator.has_recent_data
     assert coordinator.retained_weather_updated_at is None
     assert coordinator.update_interval == committed_interval != coordinator_module._LOCATION_RETRY_INTERVAL
+
+
+async def test_older_refresh_waiting_for_location_keeps_newer_payload_fresh(hass, clock, monkeypatch):
+    location_sensor = "sensor.synthetic_location"
+    hass.states.async_set(location_sensor, "synthetic", {"Location": [0.5, 0.5]})
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
+    entry.add_to_hass(hass)
+    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+    monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: "서울특별시 중구 소공동")
+    temperatures = iter(["20.0", "21.5"])
+
+    async def update(_area, _coordinate_area):
+        coordinator.api.result = {"NowTemp": next(temperatures)}
+
+    fetch = AsyncMock(side_effect=update)
+    monkeypatch.setattr(coordinator.api, "update", fetch)
+    await coordinator.async_refresh()
+    sleeping, release = asyncio.Event(), asyncio.Event()
+
+    async def sleep(_delay):
+        sleeping.set()
+        await asyncio.wait_for(release.wait(), 2)
+
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", sleep)
+    async with asyncio.TaskGroup() as tasks:
+        # Bypass HA's refresh lock so the older call can wait outside the fetch lock.
+        older = tasks.create_task(coordinator._async_update_data())
+        await asyncio.wait_for(sleeping.wait(), 2)
+        clock.now += FETCH_GAP
+        await asyncio.wait_for(coordinator.async_refresh(), 2)
+        committed = coordinator.data
+        committed_interval = coordinator.update_interval
+        assert committed == {"NowTemp": "21.5"}
+        assert coordinator.has_recent_data
+
+        hass.states.async_remove(location_sensor)
+        clock.now += FETCH_GAP
+        release.set()
+
+    assert older.result() is committed is coordinator.data
+    assert fetch.await_count == 2
+    assert coordinator.update_interval == committed_interval != coordinator_module._LOCATION_RETRY_INTERVAL
+    assert coordinator.retained_weather_updated_at is None

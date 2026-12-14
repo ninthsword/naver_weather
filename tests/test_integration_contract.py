@@ -1228,7 +1228,6 @@ class LocationForecastContractTest(unittest.TestCase):
             ("서울특별시", "Eungam동", None, None),
             ("서울특별시", "응암아파트", None, None),
             ("서울특별시", "응암동 123호", None, None),
-            ("서울특별시", "가" * 13 + "동", None, None),
             ("서울특별시", "", None, None),
             ("서울특별시", None, None, None),
             ("확인되지 않은 시", "응암동", None, None),
@@ -1240,7 +1239,10 @@ class LocationForecastContractTest(unittest.TestCase):
     def test_legal_dong_accepts_only_hangul_names_and_numbered_ga_with_canonical_parent(self):
         catalog = area_module.public_areas()
         coordinate_area = "서울특별시 은평구 응암2동"
-        for name in ("래미안101동", "힐스테이트1차동", "A동", "응암 동", ""):
+        for name in (
+            "래미안101동", "힐스테이트1차동", "A동", "응암 동", "종로가", "을지로100가",
+            "가" * 11 + "동", "가" * 11 + "1가", "",
+        ):
             with self.subTest(name=name):
                 self.assertIsNone(catalog.location_address("서울특별시", name, None))
                 self.assertIsNone(catalog.location_address("서울특별시", name, coordinate_area))
@@ -1254,12 +1256,26 @@ class LocationForecastContractTest(unittest.TestCase):
                 self.assertEqual(
                     catalog.location_weather_area(f"서울특별시 은평구 {name} 날씨"), f"서울특별시 은평구 {name}"
                 )
+        self.assertEqual(
+            catalog.location_address("서울특별시", "을지로１가", coordinate_area), "서울특별시 은평구 을지로1가"
+        )
+        self.assertEqual(catalog.location_weather_area("서울특별시 은평구 을지로１가 날씨"), "서울특별시 은평구 을지로1가")
         self.assertEqual(catalog.location_address("서울", "응암동", None), "서울특별시 응암동")
         self.assertEqual(catalog.location_address("은평구", "녹번동", None), "서울특별시 은평구 녹번동")
         self.assertEqual(catalog.location_address("서울특별시", "소공동", None), "서울특별시 중구 소공동")
         for alias_query in ("은평구 응암동", "서울 응암동", "서울 은평구 응암동"):
             with self.subTest(alias_query=alias_query):
                 self.assertIsNone(catalog.location_weather_area(alias_query))
+
+    def test_legal_dong_address_requires_a_known_canonical_coordinate_parent(self):
+        catalog = area_module.public_areas()
+        for coordinate_area, expected in (
+            ("서울 은평구 응암2동", "서울특별시 은평구 응암동"),
+            ("은평구 응암2동", "서울특별시 은평구 응암동"),
+            ("서울특별시 가짜구 응암2동", None),
+        ):
+            with self.subTest(coordinate_area=coordinate_area):
+                self.assertEqual(catalog.location_address("서울특별시", "응암동", coordinate_area), expected)
 
     def test_new_entry_and_import_keep_safe_values_and_reject_unverified_input(self):
         flow = config_flow_module.ConfigFlow()
