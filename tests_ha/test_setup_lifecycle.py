@@ -1144,9 +1144,18 @@ async def test_location_without_coordinates_uses_current_then_remembered_legal_d
     await hass.async_block_till_done()
 
 
-async def test_shared_legal_dong_label_does_not_carry_humidity_across_coordinate_dongs(hass, monkeypatch):
+@pytest.mark.parametrize(
+    ("next_area", "expected_humidity"),
+    [
+        pytest.param("서울특별시 은평구 응암2동", "61", id="same-coordinate-dong"),
+        pytest.param("서울특별시 은평구 응암3동", None, id="different-coordinate-dong"),
+    ],
+)
+async def test_shared_legal_dong_label_carries_humidity_only_within_coordinate_dong(
+    hass, monkeypatch, next_area, expected_humidity,
+):
     location_sensor = "sensor.synthetic_location"
-    first_area, second_area = "서울특별시 은평구 응암2동", "서울특별시 은평구 응암3동"
+    first_area = "서울특별시 은평구 응암2동"
     legal_area = "서울특별시 은평구 응암동"
     hass.states.async_set(location_sensor, "synthetic", {
         "Location": [0.5, 0.5], "Locality": "서울특별시", "Sub Locality": "응암동",
@@ -1165,7 +1174,6 @@ async def test_shared_legal_dong_label_does_not_carry_humidity_across_coordinate
     )
     replies[legal_weather] = Mock(status=200, text=AsyncMock(return_value=humid_markup))
     replies[_search_url(f"{first_area} 날씨")] = empty
-    replies[_search_url(f"{second_area} 날씨")] = empty
     session = Mock(get=AsyncMock(side_effect=lambda url, **_: replies[url]))
     monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
 
@@ -1174,23 +1182,25 @@ async def test_shared_legal_dong_label_does_not_carry_humidity_across_coordinate
     coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
     assert coordinator.coordinate_area == first_area and coordinator.data[NOW_HUMI[0]] == "61"
 
-    current["area"] = second_area
-    replies[_search_url(f"{second_area} 날씨")] = Mock(status=403, text=AsyncMock())
+    current["area"] = next_area
+    next_weather = _search_url(f"{next_area} 날씨")
+    replies[next_weather] = Mock(status=403, text=AsyncMock())
     await coordinator.async_refresh()
     assert not coordinator.last_update_success
-    assert coordinator._failed_coordinate_area == second_area
+    assert coordinator._failed_coordinate_area == next_area
 
-    replies[_search_url(f"{second_area} 날씨")] = empty
-    replies[legal_weather] = Mock(status=200, text=AsyncMock(return_value=plain_markup))
+    replies[next_weather] = empty
+    replies.update(_location_replies([(legal_area, "은평구 응암동", 19)]))
     session.get.reset_mock()
     await coordinator.async_refresh()
     assert [call.args[0] for call in session.get.await_args_list] == [
-        *[_search_url(f"{second_area} 날씨")] * 3, legal_weather, _search_url(f"{legal_area} 미세먼지"),
+        next_weather, next_weather, next_weather, legal_weather, _search_url(f"{legal_area} 미세먼지"),
     ]
     assert coordinator.last_update_success and coordinator.last_location_method == "sensor_address"
-    assert coordinator.coordinate_area == second_area
+    assert coordinator.coordinate_area == next_area
     assert coordinator.api.result_area == f"{legal_area} 날씨"
-    assert coordinator.data[NOW_HUMI[0]] is None
+    assert coordinator.data[NOW_TEMP[0]] == "19"
+    assert coordinator.data[NOW_HUMI[0]] == expected_humidity
     assert coordinator._failed_coordinate_area is None
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
@@ -1224,12 +1234,21 @@ async def test_setup_retry_uses_remembered_address_until_the_entry_is_removed(ha
     assert [call.args[0] for call in session.get.await_args_list] == [weather_url, weather_url, air_url]
     assert coordinator.last_location_method == "remembered_address"
 
+    other_sensor = "sensor.synthetic_other_location"
+    other_area = "서울특별시 중구 명동"
+    hass.states.async_set(other_sensor, "synthetic", {"Locality": "서울특별시 중구", "Sub Locality": "명동"})
+    other_entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: other_sensor})
+    other_entry.add_to_hass(hass)
+    replies.update(_location_replies([(other_area, "중구 명동", 19)]))
+    assert await hass.config_entries.async_setup(other_entry.entry_id)
+    await hass.async_block_till_done()
+
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    assert hass.data[DOMAIN]["remembered_areas"][entry.entry_id] == area
+    assert hass.data[DOMAIN]["remembered_areas"] == {entry.entry_id: area, other_entry.entry_id: other_area}
     assert await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
-    assert entry.entry_id not in hass.data[DOMAIN]["remembered_areas"]
+    assert hass.data[DOMAIN]["remembered_areas"] == {other_entry.entry_id: other_area}
 
 
 @pytest.mark.parametrize(
