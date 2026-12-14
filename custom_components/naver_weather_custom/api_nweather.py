@@ -1314,5 +1314,6 @@ class NWeatherAPI:
 
         except EmptyWeatherResponse:
             raise
-        except Exception:
+        except Exception as err:
+            _LOGGER.debug("네이버 날씨 갱신 중 예외가 발생했습니다: %s", type(err).__name__)
             raise UpdateFailed("네이버 날씨 정보를 갱신할 수 없습니다.") from None
