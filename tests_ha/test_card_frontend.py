@@ -12,7 +12,6 @@ from homeassistant.auth.const import GROUP_ID_READ_ONLY
 from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components import naver_weather_custom as integration
 from custom_components.naver_weather_custom import coordinator as coordinator_module
@@ -28,6 +27,7 @@ from custom_components.naver_weather_custom.const import (
     SW_VERSION,
     WEATHER_INFO,
 )
+from tests_ha._ha_compat import MockConfigEntry
 
 CARD_COMMAND = f"{DOMAIN}/card_entities"
 FRONTEND_PATH = f"/{DOMAIN}/frontend"

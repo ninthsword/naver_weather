@@ -1,6 +1,7 @@
 {
   "domain": "naver_weather_custom",
   "name": "Naver Weather Custom",
+  "categories": ["weather"],
   "config_flow": true,
   "documentation": "https://github.com/ninthsword/naver_weather",
   "issue_tracker": "https://github.com/ninthsword/naver_weather/issues",

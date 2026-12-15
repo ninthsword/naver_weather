@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from homeassistant.helpers.device_registry import DeviceInfo
-
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DEVICE_REG, DEVICE_UNREG, DOMAIN
@@ -28,16 +25,14 @@ class NWeatherBase:
         # CoordinatorEntity's Entity MRO supplies the public ``device_info``
         # property.  Set its native attribute explicitly so the coordinator
         # base cannot hide this integration's device metadata.
-        self._attr_device_info: DeviceInfo | None = {
-            "identifiers": {(DOMAIN, self.area)},
-            "manufacturer": self.api.brand_name,
-            "model": f"{self.api.model}_{self.api.version}",
-            "name": self.api.device_name,
-            "sw_version": self.api.version,
-            "configuration_url": self.api.configuration_url,
-        }
-        if self.api.location_entity is not None:
-            self._attr_device_info.pop("configuration_url")
+        self._attr_device_info: DeviceInfo | None = DeviceInfo(
+            identifiers={(DOMAIN, self.area)},
+            manufacturer=self.api.brand_name,
+            model=f"{self.api.model}_{self.api.version}",
+            name=self.api.device_name,
+            sw_version=self.api.version,
+            **({"configuration_url": self.api.configuration_url} if self.api.location_entity is None else {}),
+        )
         self.api.init_device(self.unique_id)
         self.register = self.api.get_device(self.unique_id, DEVICE_REG)
         self.unregister = self.api.get_device(self.unique_id, DEVICE_UNREG)

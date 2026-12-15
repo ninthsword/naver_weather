@@ -17,10 +17,6 @@ from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 from multidict import CIMultiDict, CIMultiDictProxy
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_fire_time_changed,
-)
 from yarl import URL
 
 from custom_components.naver_weather_custom import api_nweather as api_module
@@ -43,6 +39,7 @@ from custom_components.naver_weather_custom.const import (
 )
 from custom_components.naver_weather_custom.sensor import NWeatherForecastSensor
 from custom_components.naver_weather_custom.weather import NWeatherMain
+from tests_ha._ha_compat import MockConfigEntry, async_fire_time_changed
 
 
 def _search_url(query: str) -> str:

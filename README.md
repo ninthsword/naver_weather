@@ -433,7 +433,7 @@ Assistant에 통합구성요소를 설치하거나 어떤 서비스·장치도 �
 uv venv --python 3.14.7 .venv-ha2026.9
 uv pip sync --python .venv-ha2026.9/bin/python --require-hashes requirements-ha2026.9.lock
 npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
-devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.9/bin/python tests_ha/conftest.py tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
+devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.9/bin/python tests_ha/_ha_compat.py tests_ha/conftest.py tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
 .venv-ha2026.9/bin/python -B -m unittest discover -s tests -v
 .venv-ha2026.9/bin/python -B -m unittest discover -s tests_ha -p test_options_flow.py -v
 .venv-ha2026.9/bin/python -B -m unittest discover -s tests_ha -p test_parser_dependency.py -v
@@ -485,7 +485,7 @@ npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
 .venv-ha2026.10/bin/python -B -m unittest discover -s devtools -p test_ha2026_10_typing.py -v
 .venv-ha2026.10/bin/python -B -m pytest --collect-only -p no:cacheprovider --disable-socket --allow-unix-socket -o asyncio_mode=auto tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
 devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.10/bin/python
-devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.10/bin/python tests_ha/conftest.py tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
+devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.10/bin/python tests_ha/_ha_compat.py tests_ha/conftest.py tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
 .venv-ha2026.10/bin/python -B -m unittest discover -s tests -v
 .venv-ha2026.10/bin/python -B -m unittest discover -s tests_ha -p test_options_flow.py -v
 .venv-ha2026.10/bin/python -B -m unittest discover -s tests_ha -p test_parser_dependency.py -v
@@ -493,6 +493,36 @@ devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --python
 .venv-ha2026.10/bin/ruff check --no-cache custom_components tests tests_ha
 devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.10/bin/python devtools/ha2026_10_typing.py devtools/test_ha2026_10_typing.py
 .venv-ha2026.10/bin/ruff check --no-cache devtools/ha2026_10_typing.py devtools/test_ha2026_10_typing.py
+```
+
+## Home Assistant 2026.12 호환성 검증
+
+Home Assistant 2026.12.2와 공식 테스트 플러그인 `pytest-homeassistant==2026.12.2`를
+별도 가상 환경에 설치합니다. 이 환경에는 2026.9와 2026.10 검증에 사용하는
+`pytest-homeassistant-custom-component`를 설치하지 않습니다.
+
+```bash
+uv venv --python 3.14.7 .venv-ha2026.12
+uv pip sync --python .venv-ha2026.12/bin/python --require-hashes requirements-ha2026.12.lock
+npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
+.venv-ha2026.12/bin/python -B -m unittest discover -s tests -v
+.venv-ha2026.12/bin/python -B -m unittest discover -s tests_ha -p test_options_flow.py -v
+.venv-ha2026.12/bin/python -B -m unittest discover -s tests_ha -p test_parser_dependency.py -v
+.venv-ha2026.12/bin/python -B -m pytest -p no:cacheprovider -p no:respx --disable-socket --allow-unix-socket -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
+.venv-ha2026.12/bin/ruff check --no-cache custom_components tests tests_ha
+.venv-ha2026.12/bin/python -B - <<'PYTHON'
+import sysconfig
+from pathlib import Path
+from devtools.ha2026_10_typing import VOLUPTUOUS_EXPORTS
+
+stub = Path(sysconfig.get_path("purelib")) / "voluptuous/__init__.pyi"
+stub.write_text(
+    "".join(f"from probatio import {name} as {name}\n" for name in VOLUPTUOUS_EXPORTS),
+    encoding="utf-8",
+)
+PYTHON
+devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.12/bin/python tests_ha/_ha_compat.py tests_ha/conftest.py tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
+devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.12/bin/python
 ```
 
 ## 화면 검증
