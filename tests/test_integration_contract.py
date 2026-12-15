@@ -110,6 +110,7 @@ def install_home_assistant_shims() -> None:
     _set_attributes(homeassistant, exceptions=exceptions)
     _set_attributes(helpers, update_coordinator=update_coordinator)
     _set_attributes(helpers, device_registry=device_registry, entity_registry=entity_registry)
+    _set_attributes(device_registry, DeviceInfo=dict)
     _set_attributes(components, frontend=frontend, http=http, websocket_api=websocket_api)
     _set_attributes(frontend, add_extra_js_url=Mock())
     _set_attributes(http, server=http_server)
@@ -919,7 +920,7 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertEqual(const_module.DOMAIN, "naver_weather_custom")
         device_source = (INTEGRATION / "nweather_device.py").read_text(encoding="utf-8")
         self.assertIn('return self.area + ":" + self.device[0]', device_source)
-        self.assertIn('"identifiers": {(DOMAIN, self.area)}', device_source)
+        self.assertIn("identifiers={(DOMAIN, self.area)}", device_source)
         self.assertNotIn('"connections"', device_source)
 
     def test_entities_use_native_shared_device_info_without_identity_drift(self):
@@ -961,6 +962,7 @@ class IntegrationContractTest(unittest.TestCase):
             self.assertEqual(entity.device_info["manufacturer"], api.brand_name)
             self.assertEqual(entity.device_info["model"], f"{api.model}_{api.version}")
             self.assertEqual(entity.device_info["sw_version"], api.version)
+            self.assertEqual(entity.device_info["configuration_url"], api.configuration_url)
 
     def test_publication_lines_use_exact_notice_selector_and_kst_nearest_year(self):
         notices = [FakeNode(

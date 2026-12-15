@@ -9,7 +9,6 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import update_coordinator as ha_coordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.naver_weather_custom import api_nweather as api_module
 from custom_components.naver_weather_custom import coordinator as coordinator_module
@@ -23,6 +22,7 @@ from custom_components.naver_weather_custom.coordinator import (
     NWeatherDataUpdateCoordinator,
 )
 from custom_components.naver_weather_custom.query_area import search_url
+from tests_ha._ha_compat import MockConfigEntry
 
 FETCH_GAP = 30.0
 
