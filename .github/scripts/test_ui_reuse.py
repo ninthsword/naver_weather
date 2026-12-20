@@ -5,9 +5,11 @@ import io
 import json
 import os
 import subprocess
+import sys
 import unittest
 import zipfile
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 import ui_reuse as ui
 
@@ -18,6 +20,71 @@ def bundle(files):
         for name, data in files.items():
             archive.writestr(name, data)
     return stream.getvalue()
+
+
+class DownloadTests(unittest.TestCase):
+    host = "productionresultssa1.blob.core.windows.net"
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, GH_TOKEN="sentinel"))
+        httpx = Mock()
+        self.enterContext(patch.dict(sys.modules, {"httpx": httpx}))
+        self.stream = httpx.stream
+        self.response = Mock(status_code=200, headers={})
+        self.response.iter_raw.return_value = [b"bo", b"dy"]
+        self.stream.return_value = nullcontext(self.response)
+
+    def redirect(self, location):
+        redirect = Mock(status_code=302, headers={"Location": location, "Set-Cookie": "test=1"})
+        self.stream.side_effect = [nullcontext(redirect), nullcontext(self.response)]
+
+    def test_public(self):
+        self.assertEqual(ui.download("commits/merge/pulls", public=True), b"body")
+        request = self.stream.call_args
+        self.assertEqual(request.args, ("GET", f"https://api.github.com/repos/{ui.REPO}/commits/merge/pulls"))
+        self.assertTrue(request.kwargs["headers"]["User-Agent"])
+        self.assertNotIn("Authorization", request.kwargs["headers"])
+
+    def test_signed_storage(self):
+        location = f"https://{self.host}/zip?signature=example"
+        self.redirect(location)
+        self.assertEqual(ui.download("actions/artifacts/7/zip", archive=True), b"body")
+        first, second = self.stream.call_args_list
+        self.assertEqual(first.kwargs["headers"]["Authorization"], "Bearer sentinel")
+        self.assertEqual(second.args, ("GET", location))
+        self.assertNotIn("Authorization", second.kwargs["headers"])
+        self.assertNotIn("Cookie", second.kwargs["headers"])
+        self.assertNotIn("cookies", second.kwargs)
+        for request in (first, second):
+            self.assertFalse(request.kwargs["follow_redirects"])
+            self.assertFalse(request.kwargs["trust_env"])
+            self.assertEqual(request.kwargs["timeout"], 8)
+
+    def test_invalid_redirect(self):
+        for url in [f"http://{self.host}/zip", f"https://{self.host}.invalid/zip",
+                    f"https://user@{self.host}/zip", f"https://{self.host}:123/zip",
+                    "https://other.blob.core.windows.net/zip"]:
+            self.redirect(url)
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                ui.download("archive", archive=True)
+        self.assertTrue(all(c.args[1].startswith("https://api.github.com/") for c in self.stream.call_args_list))
+
+    def test_no_second_redirect(self):
+        self.redirect(f"https://{self.host}/zip?signature=example")
+        self.response.status_code = 302
+        with self.assertRaises(ValueError):
+            ui.download("archive", archive=True)
+        self.assertEqual(self.stream.call_count, 2)
+
+    def test_reject_incomplete(self):
+        for status, link in [(302, None), (403, None), (200, "next")]:
+            self.response.status_code = status
+            self.response.headers = {"Link": link} if link else {}
+            with self.assertRaises(ValueError):
+                ui.download("runs")
+        self.response.headers = {}
+        with patch.object(ui, "LIMIT", 3), self.assertRaises(ValueError):
+            ui.download("archive", archive=True)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -37,11 +104,12 @@ class EvidenceTests(unittest.TestCase):
                        merge_commit_sha="merge", base=dict(repo=repo, ref="master", sha="base"),
                        head=dict(repo=repo, sha="head"))
         success = dict(status="completed", conclusion="success")
-        self.run = dict(**success, id=88, workflow_id=ui.WORKFLOW_ID, path=ui.WORKFLOW,
+        self.workflow_run = dict(**success, id=88, workflow_id=ui.WORKFLOW_ID, path=ui.WORKFLOW,
                         repository=repo, head_repository=repo, head_sha="head", event="pull_request",
                         run_attempt=1, updated_at="2026-01-01T00:00:00Z", pull_requests=[])
+        self.screen = dict(**success, name=ui.SCREEN)
         self.job = dict(**success, name="Home Assistant 2026.10.0 screens", run_id=88, run_attempt=1,
-                        steps=[dict(**success, name=name) for name in (ui.SCREEN, ui.PRODUCE)])
+                        steps=[self.screen, dict(**success, name=ui.PRODUCE)])
         self.artifact = dict(id=7, name="ui-check-88-1", expired=False, size_in_bytes=len(self.data),
                              expires_at="2099-01-01T00:00:00Z", workflow_run=dict(id=88, head_sha="head"),
                              digest="sha256:" + hashlib.sha256(self.data).hexdigest())
@@ -50,7 +118,7 @@ class EvidenceTests(unittest.TestCase):
             "actions/runs/99": dict(workflow_id=ui.WORKFLOW_ID, head_sha="merge",
                                     created_at="2026-01-01T00:01:00Z"),
             f"actions/workflows/{ui.WORKFLOW_ID}/runs?event=pull_request&head_sha=head":
-                dict(total_count=1, workflow_runs=[self.run]),
+                dict(total_count=1, workflow_runs=[self.workflow_run]),
             "actions/runs/88/attempts/1/jobs": dict(total_count=1, jobs=[self.job]),
             "actions/runs/88/artifacts": dict(total_count=1, artifacts=[self.artifact]),
         }
@@ -74,10 +142,10 @@ class EvidenceTests(unittest.TestCase):
             (self.pr, "merged_at", None), (self.pr, "merge_commit_sha", "other"),
             (self.pr, "number", 46), (self.pr["base"], "sha", "other"),
             (self.pr["head"], "repo", {"full_name": "fork"}),
-            (self.run, "run_attempt", 2), (self.run, "conclusion", "failure"),
-            (self.run, "workflow_id", 1), (self.run, "head_sha", "other"),
-            (self.run, "updated_at", "2027-01-01T00:00:00Z"),
-            (self.job, "conclusion", "failure"), (self.job["steps"][0], "conclusion", "skipped"),
+            (self.workflow_run, "run_attempt", 2), (self.workflow_run, "conclusion", "failure"),
+            (self.workflow_run, "workflow_id", 1), (self.workflow_run, "head_sha", "other"),
+            (self.workflow_run, "updated_at", "2027-01-01T00:00:00Z"),
+            (self.job, "conclusion", "failure"), (self.screen, "conclusion", "skipped"),
             (self.artifact, "expired", True), (self.artifact, "expires_at", "2020-01-01T00:00:00Z"),
             (self.artifact, "digest", "wrong"), (self.artifact, "name", "ui-check-88-2"),
             (self.artifact, "workflow_run", {"id": 9}),
@@ -125,12 +193,12 @@ class EvidenceTests(unittest.TestCase):
             ]
             with self.assertRaises(subprocess.CalledProcessError):
                 ui.snapshot()
-            self.assertEqual([call.args[0][1] for call in run.call_args_list],
+            self.assertEqual([invocation.args[0][1] for invocation in run.call_args_list],
                              ["rev-parse", "cat-file", "diff"])
-            for call in run.call_args_list:
-                self.assertNotIn("GH_TOKEN", call.kwargs["env"])
-                self.assertEqual(call.kwargs["stdout"], subprocess.PIPE)
-                self.assertEqual(call.kwargs["stderr"], subprocess.DEVNULL)
+            for invocation in run.call_args_list:
+                self.assertNotIn("GH_TOKEN", invocation.kwargs["env"])
+                self.assertEqual(invocation.kwargs["stdout"], subprocess.PIPE)
+                self.assertEqual(invocation.kwargs["stderr"], subprocess.DEVNULL)
 
     def test_checkout(self):
         with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"), self.assertRaises(ValueError):

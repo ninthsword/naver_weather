@@ -5,13 +5,14 @@ import io
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import zipfile
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
 REPO = "ninthsword/naver_weather"
 WORKFLOW = ".github/workflows/ui-check.yml"
@@ -119,19 +120,43 @@ def proof(state, pr, run):
     return json.dumps({**state, "pr": number(pr), "run": number(run)}, sort_keys=True).encode()
 
 
+def read_response(response, limit):
+    require(response.status_code == 200 and "Link" not in response.headers)
+    require(response.headers.get("Content-Encoding", "identity") == "identity")
+    data = bytearray()
+    for chunk in response.iter_raw(chunk_size=65536):
+        require(len(data) + len(chunk) <= limit)
+        data.extend(chunk)
+    return bytes(data)
+
+
 def download(path, *, public=False, archive=False):
-    request = Request(f"https://api.github.com/repos/{REPO}/{path}")
+    import httpx
+
+    headers = {"User-Agent": "naver-weather-ui-check", "Accept-Encoding": "identity"}
+    api_headers = headers.copy()
     if not public:
-        # Artifact downloads redirect to signed storage. Never forward the token.
-        request.add_unredirected_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])
-    limit = LIMIT if archive else 2 * 1024 * 1024
-    with urlopen(request, timeout=8) as response:
-        require(response.status == 200 and response.url.startswith("https://"))
-        require(archive or response.url == request.full_url)
-        require(not response.headers.get("Link"))
-        data = response.read(limit + 1)
-    require(len(data) <= limit)
-    return data
+        api_headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+    with httpx.stream(
+        "GET", f"https://api.github.com/repos/{REPO}/{path}", headers=api_headers,
+        timeout=8, follow_redirects=False, trust_env=False,
+    ) as response:
+        if not archive or response.status_code != 302:
+            return read_response(response, LIMIT if archive else 2 * 1024 * 1024)
+        require(not public and "Link" not in response.headers)
+        target = urlsplit(response.headers["Location"])
+        require(target.scheme == "https" and not target.fragment)
+        require(re.fullmatch(
+            r"productionresultssa[0-9]+\.blob\.core\.windows\.net|[a-z0-9-]+\.results\.githubusercontent\.com",
+            target.netloc,
+        ))
+        require(target.path.startswith("/") and not target.path.startswith("//"))
+
+    # A separate client keeps API cookies and authorization out of storage requests.
+    with httpx.stream(
+        "GET", target.geturl(), headers=headers, timeout=8, follow_redirects=False, trust_env=False,
+    ) as storage:
+        return read_response(storage, LIMIT)
 
 
 def api(path, *, public=False):
