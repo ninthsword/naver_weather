@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   ui-check:
@@ -16,6 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.14.7'
@@ -30,17 +32,32 @@ jobs:
           uv pip sync --python .venv-ui/bin/python --require-hashes requirements-ui.lock
           npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
       - name: Lint UI check
-        run: uvx --from ruff==0.16.4 ruff check devtools/ui_check
+        run: uvx --from ruff==0.16.4 ruff check devtools/ui_check .github/scripts
       - name: Type check and test the UI check's failure path
         run: |
-          devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ui/bin/python devtools/ui_check
+          devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ui/bin/python devtools/ui_check .github/scripts
           .venv-ui/bin/python -B -m unittest discover -s devtools/ui_check -p 'test_*.py' -v
+          .venv-ui/bin/python -I -S -B -m unittest discover -s .github/scripts -p 'test_ui_reuse.py' -v
       - name: Install Chromium
         run: .venv-ui/bin/python -m playwright install --with-deps chromium
+      - name: Verify prior screen evidence
+        id: prior
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.run_attempt == '1' && github.repository == 'ninthsword/naver_weather'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout --kill-after=5s 90s .venv-ui/bin/python -I -B .github/scripts/ui_reuse.py lookup
       - name: Run Home Assistant and check its screens
+        if: steps.prior.outcome != 'success' || steps.prior.outputs.reuse != 'true'
         run: .venv-ui/bin/python -B devtools/ui_check/check.py --out "$RUNNER_TEMP/ui-check"
+      - name: Record screen evidence
+        if: github.event_name == 'pull_request' && github.run_attempt == '1' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: timeout --kill-after=5s 45s .venv-ui/bin/python -I -B .github/scripts/ui_reuse.py record
       - name: Keep screenshots and the Home Assistant log
-        if: always()
+        if: always() && (steps.prior.outcome != 'success' || steps.prior.outputs.reuse != 'true')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ui-check-${{ github.run_id }}-${{ github.run_attempt }}
