@@ -21,3 +21,17 @@ updates:
     open-pull-requests-limit: 2
     cooldown:
       default-days: 7
+  - package-ecosystem: docker
+    directory: "/browser_service"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+  - package-ecosystem: pip
+    directory: "/browser_service"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
