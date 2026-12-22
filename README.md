@@ -307,7 +307,36 @@ docker compose up -d --build
 스크립트, 이미지 등은 불러오지 않습니다. `search.naver.com` 이외의 호스트에는 접속하지
 않습니다. 컨테이너는 추가 권한 없이 읽기 전용 루트 파일 시스템에서 실행되며, 메모리와
 프로세스 수가 제한됩니다. 업데이트하려면 저장소의 새 파일을 받은 뒤 같은
-`docker compose up -d --build` 명령을 다시 실행하세요.
+`docker compose up -d --build` 명령을 다시 실행하세요. 저장소 파일이 그대로여도 다음
+명령으로 이미지를 처음부터 다시 빌드하면 최신 시스템 패키지가 반영됩니다.
+
+```sh
+docker compose build --pull --no-cache
+docker compose up -d
+```
+
+Chromium은 컨테이너 안에서 자체 샌드박스를 켜고 실행됩니다. 이 샌드박스에는 사용자
+네임스페이스(user namespace)를 허용하는 Docker 호스트가 필요합니다. 호스트가 허용하지
+않으면 서비스는 샌드박스 없이 실행하지 않고 오류로 응답하며, 통합구성요소는 네이버에
+직접 요청합니다. 샌드박스에 필요한 시스템 호출은 `seccomp.json`에서 허용합니다. 이 파일은
+[moby/profiles](https://github.com/moby/profiles)의 Docker 기본 seccomp 프로필(커밋
+`8c7b0d245fcc96dcb12ded02e1c2a976933cda90`, Apache-2.0)에 `chroot`, `clone`, `unshare`를
+허용하는 규칙 하나를 이 프로젝트에서 시험해 추가한 것입니다. 라이선스 전문은 `LICENSE.seccomp`에
+있습니다.
+
+기본값으로는 서비스 포트에 접속할 수 있는 모든 클라이언트에 응답합니다. 특정
+클라이언트에만 응답하게 하려면 `compose.yaml`과 같은 디렉터리에 `.env` 파일을 만들고
+Home Assistant의 IPv4 주소를 적으세요. 다음 주소는 예시이며, 여러 개는 쉼표로 구분합니다.
+
+```sh
+NAVER_RENDER_CLIENTS=192.0.2.10
+```
+
+설정을 추가하거나 바꾼 뒤에는 `docker compose up -d`를 다시 실행해야 적용됩니다.
+목록에 없는 주소의 연결은 응답 없이 닫습니다. IPv4 주소만 사용할 수 있으며, IPv6 주소나
+호스트 이름 등 다른 값이 있으면 서비스가 시작되지 않습니다. Docker 호스트 자체에서 보낸
+요청이나 Docker가 중계한 요청(예: IPv6 클라이언트의 요청)은 Docker 네트워크의 게이트웨이
+주소로 들어옵니다. 따라서 게이트웨이 주소를 목록에 넣으면 이런 요청이 모두 허용됩니다.
 
 Home Assistant의 네이버 날씨 통합구성요소 옵션에서 **브라우저 서비스 주소**에
 `http://<server>:8765`를 입력하세요. `<server>`는 Home Assistant에서 접근할 수 있는
