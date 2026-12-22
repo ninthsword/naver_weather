@@ -303,6 +303,12 @@ cd browser_service
 docker compose up -d --build
 ```
 
+서비스는 JavaScript를 끈 채 요청받은 네이버 검색 문서만 열고, 그 페이지에 들어 있는
+스크립트, 이미지 등은 불러오지 않습니다. `search.naver.com` 이외의 호스트에는 접속하지
+않습니다. 컨테이너는 추가 권한 없이 읽기 전용 루트 파일 시스템에서 실행되며, 메모리와
+프로세스 수가 제한됩니다. 업데이트하려면 저장소의 새 파일을 받은 뒤 같은
+`docker compose up -d --build` 명령을 다시 실행하세요.
+
 Home Assistant의 네이버 날씨 통합구성요소 옵션에서 **브라우저 서비스 주소**에
 `http://<server>:8765`를 입력하세요. `<server>`는 Home Assistant에서 접근할 수 있는
 서버 주소로 바꾸고, `/render` 경로는 붙이지 않습니다. 날씨와 대기질 페이지를 모두

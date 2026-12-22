@@ -9,6 +9,9 @@ from urllib.parse import parse_qs, urlsplit
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, BrowserContext, Playwright, Route
 
+# Page routes do not see redirect hops, so Chromium itself resolves no other host, IP addresses included.
+ONLY_NAVER_SEARCH = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE search.naver.com"
+
 
 def is_allowed_url(url: str) -> bool:
     """Accept only HTTPS Naver search documents, without credentials or a port."""
@@ -41,27 +44,36 @@ class Renderer:
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
 
-    def _drop_browser(self) -> None:
+    def _reset(self) -> None:
+        """Drop the browser and its driver, so the next render starts both again."""
         browser, self._browser = self._browser, None
+        playwright, self._playwright = self._playwright, None
         self._context = None
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
+        for stop in (browser and browser.close, playwright and playwright.stop):
+            if stop is not None:
+                try:
+                    stop()
+                except Exception:
+                    pass
 
     @staticmethod
-    def _route(route: "Route") -> None:
-        request = route.request
-        if request.resource_type in {"image", "media", "font"} or (
-            request.is_navigation_request() and not is_allowed_url(request.url)
-        ):
-            route.abort()
-        else:
-            route.continue_()
+    def _first_document_only() -> "Callable[[Route], None]":
+        """Return a page route that lets out only the page's first request, if it is an allowed navigation."""
+        first = True
+
+        def handle(route: "Route") -> None:
+            nonlocal first
+            allowed = first and route.request.is_navigation_request() and is_allowed_url(route.request.url)
+            first = False
+            if allowed:
+                route.continue_()
+            else:
+                route.abort()
+
+        return handle
 
     def render(self, url: str) -> tuple[int, str]:
-        """Return HTML or a query-free error, resetting Chromium after an error."""
+        """Return HTML or a query-free error, resetting Chromium and its driver after an error."""
         page = None
         try:
             if self._browser is not None and not self._browser.is_connected():
@@ -69,11 +81,11 @@ class Renderer:
             if self._browser is None:
                 if self._playwright is None:
                     self._playwright = self._start()
-                self._browser = self._playwright.chromium.launch(headless=True)
-                self._context = self._browser.new_context(locale="ko-KR")
+                self._browser = self._playwright.chromium.launch(headless=True, args=[ONLY_NAVER_SEARCH])
+                self._context = self._browser.new_context(locale="ko-KR", java_script_enabled=False)
             assert self._context is not None
             page = self._context.new_page()
-            page.route("**/*", self._route)
+            page.route("**/*", self._first_document_only())
             response = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             if response is None:
                 return 502, "네이버 응답 없음"
@@ -85,14 +97,14 @@ class Renderer:
                 return 502, "허용되지 않은 이동(redirect)"
             return 200, page.content()
         except Exception as error:
-            self._drop_browser()
+            self._reset()
             return 502, f"브라우저 오류: {type(error).__name__}"
         finally:
             if page is not None:
                 try:
                     page.close()
                 except Exception:
-                    self._drop_browser()
+                    self._reset()
 
 
 class Handler(BaseHTTPRequestHandler):
