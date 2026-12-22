@@ -4,5 +4,16 @@ services:
     restart: unless-stopped
     init: true
     shm_size: 1gb
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      HOME: /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 512
     ports:
       - "8765:8765"

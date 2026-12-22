@@ -1,8 +1,11 @@
 """Offline HTTP and browser lifecycle tests; Playwright is not installed."""
 
 import io
+import re
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
@@ -135,37 +138,53 @@ class RendererTest(unittest.TestCase):
         self.assertEqual(self.renderer.render(SEARCH), (200, HTML))
         self.assertEqual(self.renderer.render(SEARCH + "?query=weather"), (200, HTML))
         self.start.assert_called_once_with()
-        self.chromium.launch.assert_called_once_with(headless=True)
-        self.browser.new_context.assert_called_once_with(locale="ko-KR")
+        self.chromium.launch.assert_called_once_with(
+            headless=True, args=["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE search.naver.com"]
+        )
+        self.browser.new_context.assert_called_once_with(locale="ko-KR", java_script_enabled=False)
         self.assertEqual(self.context.new_page.call_count, 2)
         for page in (self.page, second_page):
             page.route.assert_called_once()
             page.close.assert_called_once_with()
         self.page.goto.assert_called_once_with(SEARCH, wait_until="domcontentloaded", timeout=30_000)
         self.browser.close.assert_not_called()
+        self.playwright.stop.assert_not_called()
 
-    def test_request_routes_block_heavy_resources_and_unapproved_navigations(self) -> None:
+    def _decision(self, handler: Callable[[Mock], None], url: str, navigation: bool, resource: str = "document") -> str:
+        request = Mock(resource_type=resource, url=url)
+        request.is_navigation_request.return_value = navigation
+        route = Mock(request=request)
+        handler(route)
+        self.assertEqual(route.continue_.call_count + route.abort.call_count, 1)
+        return "continue" if route.continue_.called else "abort"
+
+    def _page_route(self) -> Callable[[Mock], None]:
+        """Render one page and return the route handler it registered."""
+        self.page.route.reset_mock()
         self.renderer.render(SEARCH)
         pattern, handler = self.page.route.call_args.args
         self.assertEqual(pattern, "**/*")
-        for resource, navigation, url, aborted in (
-            ("image", False, SEARCH, True),
-            ("media", False, SEARCH, True),
-            ("font", False, SEARCH, True),
-            ("document", True, "https://example.invalid/", True),
-            ("document", True, "http://search.naver.com/search.naver", True),
-            ("document", True, SEARCH, False),
-            ("script", False, "https://example.invalid/script.js", False),
-            ("xhr", False, "https://example.invalid/data", False),
-            ("stylesheet", False, "https://example.invalid/style.css", False),
+        return handler
+
+    def test_only_the_first_request_of_each_page_goes_out(self) -> None:
+        for _ in range(2):
+            handler = self._page_route()
+            self.assertEqual(self._decision(handler, SEARCH, True), "continue")
+            self.assertEqual(self._decision(handler, SEARCH, True), "abort")
+            for resource in ("script", "stylesheet", "xhr", "image", "media", "font"):
+                with self.subTest(resource=resource):
+                    self.assertEqual(self._decision(handler, SEARCH, False, resource), "abort")
+
+    def test_first_request_must_be_an_allowed_navigation(self) -> None:
+        for url, navigation in (
+            ("https://example.invalid/", True),
+            ("http://search.naver.com/search.naver", True),
+            (SEARCH, False),
         ):
-            with self.subTest(resource=resource, navigation=navigation, url=url):
-                request = Mock(resource_type=resource, url=url)
-                request.is_navigation_request.return_value = navigation
-                route = Mock(request=request)
-                handler(route)
-                (route.abort if aborted else route.continue_).assert_called_once_with()
-                (route.continue_ if aborted else route.abort).assert_not_called()
+            with self.subTest(url=url, navigation=navigation):
+                handler = self._page_route()
+                self.assertEqual(self._decision(handler, url, navigation), "abort")
+                self.assertEqual(self._decision(handler, SEARCH, True), "abort")
 
     def test_upstream_status_and_missing_response_never_return_html(self) -> None:
         for response, expected in ((Mock(status=403, url=SEARCH), "403"), (None, "응답 없음")):
@@ -179,6 +198,7 @@ class RendererTest(unittest.TestCase):
                 self.page.content.assert_not_called()
                 self.page.close.assert_called_once_with()
         self.browser.close.assert_not_called()
+        self.playwright.stop.assert_not_called()
 
     def test_both_response_and_serialized_document_must_stay_on_naver_search(self) -> None:
         for response_url, page_url in (("https://example.invalid/", SEARCH), (SEARCH, "https://example.invalid/")):
@@ -192,37 +212,73 @@ class RendererTest(unittest.TestCase):
                 self.assertNotIn(HTML, body)
                 self.page.content.assert_not_called()
                 self.page.close.assert_called_once_with()
+        self.browser.close.assert_not_called()
+        self.playwright.stop.assert_not_called()
 
-    def test_browser_errors_drop_browser_and_next_render_relaunches(self) -> None:
-        for operation in ("new_page", "route", "goto", "content"):
-            with self.subTest(operation=operation):
-                self.setUp()
-                method = self.context.new_page if operation == "new_page" else getattr(self.page, operation)
-                method.side_effect = TimeoutError(SEARCH + "?query=private-area")
-                self.browser.close.side_effect = RuntimeError("closing failed")
-                status, body = self.renderer.render(SEARCH)
-                self.assertEqual(status, 502)
-                self.assertIn("TimeoutError", body)
-                self.assertNotIn("private-area", body)
-                self.assertNotIn(SEARCH, body)
-                self.browser.close.assert_called_once_with()
-                if operation != "new_page":
-                    self.page.close.assert_called_once_with()
-                method.side_effect = None
-                self.assertEqual(self.renderer.render(SEARCH), (200, HTML))
-                self.assertEqual(self.chromium.launch.call_count, 2)
+    def _assert_stopped_then_restarted(self) -> None:
+        """Both parts were stopped once; the next render starts both again."""
+        self.browser.close.assert_called_once_with()
+        self.playwright.stop.assert_called_once_with()
+        self.assertEqual(self.start.call_count, 1)
+        self.assertEqual(self.renderer.render(SEARCH), (200, HTML))
+        self.assertEqual(self.start.call_count, 2)
+        self.assertEqual(self.chromium.launch.call_count, 2)
 
-    def test_disconnected_browser_is_closed_then_next_render_relaunches(self) -> None:
+    def test_errors_stop_browser_and_driver_and_next_render_restarts_both(self) -> None:
+        for operation in ("new_context", "new_page", "route", "goto", "content"):
+            for failing_stop in ("browser", "playwright"):
+                with self.subTest(operation=operation, failing_stop=failing_stop):
+                    self.setUp()
+                    owner = {"new_context": self.browser, "new_page": self.context}.get(operation, self.page)
+                    method = getattr(owner, operation)
+                    method.side_effect = TimeoutError(SEARCH + "?query=private-area")
+                    stop = self.browser.close if failing_stop == "browser" else self.playwright.stop
+                    stop.side_effect = RuntimeError("stopping failed")
+                    status, body = self.renderer.render(SEARCH)
+                    self.assertEqual(status, 502)
+                    self.assertIn("TimeoutError", body)
+                    self.assertNotIn("private-area", body)
+                    self.assertNotIn(SEARCH, body)
+                    if owner is self.page:
+                        self.page.close.assert_called_once_with()
+                    method.side_effect = None
+                    self._assert_stopped_then_restarted()
+
+    def test_launch_error_stops_the_driver_and_next_render_starts_a_new_one(self) -> None:
+        self.chromium.launch.side_effect = TimeoutError
+        self.assertEqual(self.renderer.render(SEARCH), (502, "브라우저 오류: TimeoutError"))
+        self.browser.close.assert_not_called()
+        self.playwright.stop.assert_called_once_with()
+        self.chromium.launch.side_effect = None
+        self.assertEqual(self.renderer.render(SEARCH), (200, HTML))
+        self.assertEqual(self.start.call_count, 2)
+
+    def test_disconnected_browser_stops_both_then_next_render_restarts(self) -> None:
         self.assertEqual(self.renderer.render(SEARCH), (200, HTML))
         self.browser.is_connected.return_value = False
+        self.browser.close.side_effect = RuntimeError("closing failed")
         status, body = self.renderer.render(SEARCH)
         self.assertEqual(status, 502)
         self.assertIn("ConnectionError", body)
-        self.browser.close.assert_called_once_with()
         self.assertEqual(self.context.new_page.call_count, 1)
         self.browser.is_connected.return_value = True
+        self._assert_stopped_then_restarted()
+
+    def test_failed_page_close_keeps_the_html_and_stops_both(self) -> None:
+        self.page.close.side_effect = RuntimeError("closing failed")
+        self.browser.close.side_effect = RuntimeError("closing failed")
         self.assertEqual(self.renderer.render(SEARCH), (200, HTML))
-        self.assertEqual(self.chromium.launch.call_count, 2)
+        self.page.close.side_effect = None
+        self._assert_stopped_then_restarted()
+
+
+class VersionTest(unittest.TestCase):
+    def test_image_and_python_package_use_the_same_playwright_version(self) -> None:
+        directory = Path(__file__).parent
+        image = re.findall(r"^FROM mcr\.microsoft\.com/playwright/python:v([\d.]+)-", (directory / "Dockerfile").read_text(), re.M)
+        package = re.findall(r"^playwright==([\d.]+)", (directory / "requirements.txt").read_text(), re.M)
+        self.assertEqual(len(image), 1)
+        self.assertEqual(image, package)
 
 
 if __name__ == "__main__":
