@@ -9,10 +9,12 @@ services:
       - /tmp
     environment:
       HOME: /tmp
+      NAVER_RENDER_CLIENTS: ${NAVER_RENDER_CLIENTS:-}
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+      - seccomp:./seccomp.json
     mem_limit: 2g
     pids_limit: 512
     ports:

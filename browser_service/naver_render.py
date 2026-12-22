@@ -1,8 +1,10 @@
 """Render Naver search pages with a lazily started, shared Chromium browser."""
 
+import os
 import sys
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from ipaddress import IPv4Address
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
@@ -81,7 +83,7 @@ class Renderer:
             if self._browser is None:
                 if self._playwright is None:
                     self._playwright = self._start()
-                self._browser = self._playwright.chromium.launch(headless=True, args=[ONLY_NAVER_SEARCH])
+                self._browser = self._playwright.chromium.launch(headless=True, chromium_sandbox=True, args=[ONLY_NAVER_SEARCH])
                 self._context = self._browser.new_context(locale="ko-KR", java_script_enabled=False)
             assert self._context is not None
             page = self._context.new_page()
@@ -155,9 +157,28 @@ class Handler(BaseHTTPRequestHandler):
         """Suppress error messages, which can contain the raw request line."""
 
 
+def allowed_clients(value: str) -> frozenset[str]:
+    """Read comma-separated client IPv4 addresses; an empty value allows every client, a malformed one raises."""
+    if not value.strip():
+        return frozenset()
+    return frozenset(str(IPv4Address(part.strip())) for part in value.split(","))
+
+
+class Server(HTTPServer):
+    """Drop connections from clients that are not listed before reading their request."""
+
+    clients: frozenset[str] = frozenset()
+
+    def verify_request(self, request: object, client_address: tuple[str, int]) -> bool:
+        address = client_address[0]
+        return not self.clients or address in self.clients or IPv4Address(address).is_loopback
+
+
 def main() -> None:
     """Serve one request at a time on the container's published port."""
-    with HTTPServer(("0.0.0.0", 8765), Handler) as server:
+    clients = allowed_clients(os.environ.get("NAVER_RENDER_CLIENTS", ""))
+    with Server(("0.0.0.0", 8765), Handler) as server:
+        server.clients = clients
         server.serve_forever()
 
 

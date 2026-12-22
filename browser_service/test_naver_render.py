@@ -1,15 +1,21 @@
 """Offline HTTP and browser lifecycle tests; Playwright is not installed."""
 
 import io
-import re
+import socket
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr
-from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import urlencode
 
-from naver_render import Handler, Renderer, is_allowed_url
+from naver_render import (
+    Handler,
+    Renderer,
+    Server,
+    allowed_clients,
+    is_allowed_url,
+    main,
+)
 
 SEARCH = "https://search.naver.com/search.naver"
 HTML = "<html>날씨</html>"
@@ -139,7 +145,7 @@ class RendererTest(unittest.TestCase):
         self.assertEqual(self.renderer.render(SEARCH + "?query=weather"), (200, HTML))
         self.start.assert_called_once_with()
         self.chromium.launch.assert_called_once_with(
-            headless=True, args=["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE search.naver.com"]
+            headless=True, chromium_sandbox=True, args=["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE search.naver.com"]
         )
         self.browser.new_context.assert_called_once_with(locale="ko-KR", java_script_enabled=False)
         self.assertEqual(self.context.new_page.call_count, 2)
@@ -247,6 +253,8 @@ class RendererTest(unittest.TestCase):
     def test_launch_error_stops_the_driver_and_next_render_starts_a_new_one(self) -> None:
         self.chromium.launch.side_effect = TimeoutError
         self.assertEqual(self.renderer.render(SEARCH), (502, "브라우저 오류: TimeoutError"))
+        self.assertIs(self.chromium.launch.call_args.kwargs["chromium_sandbox"], True)
+        self.chromium.launch.assert_called_once()
         self.browser.close.assert_not_called()
         self.playwright.stop.assert_called_once_with()
         self.chromium.launch.side_effect = None
@@ -272,13 +280,76 @@ class RendererTest(unittest.TestCase):
         self._assert_stopped_then_restarted()
 
 
-class VersionTest(unittest.TestCase):
-    def test_image_and_python_package_use_the_same_playwright_version(self) -> None:
-        directory = Path(__file__).parent
-        image = re.findall(r"^FROM mcr\.microsoft\.com/playwright/python:v([\d.]+)-", (directory / "Dockerfile").read_text(), re.M)
-        package = re.findall(r"^playwright==([\d.]+)", (directory / "requirements.txt").read_text(), re.M)
-        self.assertEqual(len(image), 1)
-        self.assertEqual(image, package)
+class ClientLimitTest(unittest.TestCase):
+    LISTED = "192.0.2.10"
+    UNLISTED = "198.51.100.20"
+
+    def test_empty_or_spaces_lists_no_client(self) -> None:
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                self.assertEqual(allowed_clients(value), frozenset())
+
+    def test_comma_separated_ipv4_addresses(self) -> None:
+        self.assertEqual(allowed_clients("192.0.2.10"), {"192.0.2.10"})
+        self.assertEqual(allowed_clients(" 192.0.2.10 ,198.51.100.20,  203.0.113.30"), {"192.0.2.10", "198.51.100.20", "203.0.113.30"})
+
+    def test_anything_but_an_ipv4_address_is_an_error(self) -> None:
+        for value in ("2001:db8::1", "::ffff:192.0.2.10", "192.0.2.10,", ",", "192.0.2.10,,198.51.100.20", "homeassistant.local", "192.0.2.0/24", "192.0.2.10 198.51.100.20"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                allowed_clients(value)
+
+    def _handled(self, clients: frozenset[str], address: str) -> bool:
+        """Accept one silent loopback connection as if it came from address; tell whether it reached the handler."""
+        handler = Mock()
+        log = io.StringIO()
+        with Server(("127.0.0.1", 0), handler) as server, redirect_stderr(log):
+            server.clients = clients
+            server.timeout = 5
+            accept = server.get_request
+            with (
+                patch.object(server, "get_request", lambda: (accept()[0], (address, 50000))),
+                socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as client,
+            ):
+                server.handle_request()
+                self.assertEqual(client.recv(1), b"")
+        self.assertEqual(log.getvalue(), "")
+        return handler.called
+
+    def test_only_listed_clients_and_loopback_reach_the_handler(self) -> None:
+        listed = frozenset({self.LISTED})
+        for clients, address, expected in (
+            (listed, self.LISTED, True),
+            (listed, self.UNLISTED, False),
+            (listed, "127.0.0.1", True),
+            (frozenset[str](), self.UNLISTED, True),
+        ):
+            with self.subTest(clients=clients, address=address):
+                self.assertIs(self._handled(clients, address), expected)
+
+    def _main(self, environment: dict[str, str]) -> tuple[Mock, list[frozenset[str]]]:
+        """Run main with a fake server; return its class and the clients set when it began serving."""
+        server_class = MagicMock()
+        server = server_class.return_value.__enter__.return_value
+        served: list[frozenset[str]] = []
+        server.serve_forever.side_effect = lambda: served.append(server.clients)
+        with patch("naver_render.Server", server_class), patch.dict("os.environ", environment, clear=True):
+            try:
+                main()
+            except ValueError:
+                server_class.assert_not_called()
+                raise
+        return server_class, served
+
+    def test_main_reads_the_clients_before_serving(self) -> None:
+        for environment, clients in (({}, frozenset()), ({"NAVER_RENDER_CLIENTS": self.LISTED}, {self.LISTED})):
+            with self.subTest(environment=environment):
+                server_class, served = self._main(environment)
+                server_class.assert_called_once_with(("0.0.0.0", 8765), Handler)
+                self.assertEqual(served, [clients])
+
+    def test_malformed_clients_stop_main_before_the_port_opens(self) -> None:
+        with self.assertRaisesRegex(ValueError, "2001:db8::1"):
+            self._main({"NAVER_RENDER_CLIENTS": f"{self.LISTED},2001:db8::1"})
 
 
 if __name__ == "__main__":

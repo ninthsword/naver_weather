@@ -12,3 +12,6 @@
 /.venv-ha2026.10/
 /.venv-ha2026.12/
 /.venv-ui/
+
+# Operator settings of the browser service, client addresses included
+/browser_service/.env
