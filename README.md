@@ -1,6 +1,6 @@
 원작: [miumi](https://github.com/miumida/naver_weather)
 
-v2.5.3-0.19
+v2.5.3-0.20
 
 # 네이버 날씨 for HA
 
@@ -159,7 +159,7 @@ Home Assistant에 포함된 행정구역 경계에서 읍·면·동을 찾고, �
 
 휴대전화 주소는 `Locality` 아래에 등록된 `Sub Locality`를 우선 사용합니다. 등록된
 하위 지역이 없으면 좌표로 찾은 지역의 상위 지역명에 `Sub Locality`의 법정동 이름을
-붙입니다. 법정동 이름은 한글로만 된 10자 이하의 이름에 동·읍·면·리가 붙거나, 한글 이름에
+붙입니다. 법정동 이름은 한글 1~10자 뒤에 동·읍·면·리가 붙거나, 한글 1~10자 뒤에
 한두 자리 숫자와 가가 붙은 형태(예: 을지로1가)여야 합니다. `래미안101동`처럼 동 앞에 숫자가
 있으면 아파트 동 번호로 보고 사용하지 않습니다. 상위 지역명은 입력된 약칭 대신 확인된 전체
 지역명으로 바꿔 보냅니다. 좌표로
@@ -333,7 +333,8 @@ NAVER_RENDER_CLIENTS=192.0.2.10
 ```
 
 설정을 추가하거나 바꾼 뒤에는 `docker compose up -d`를 다시 실행해야 적용됩니다.
-목록에 없는 주소의 연결은 응답 없이 닫습니다. IPv4 주소만 사용할 수 있으며, IPv6 주소나
+`NAVER_RENDER_CLIENTS`를 설정해도 IPv4 루프백 주소(`127.0.0.0/8`)는 항상 허용합니다.
+루프백 외의 주소가 목록에 없으면 응답 없이 연결을 닫습니다. IPv4 주소만 사용할 수 있으며, IPv6 주소나
 호스트 이름 등 다른 값이 있으면 서비스가 시작되지 않습니다. Docker 호스트 자체에서 보낸
 요청이나 Docker가 중계한 요청(예: IPv6 클라이언트의 요청)은 Docker 네트워크의 게이트웨이
 주소로 들어옵니다. 따라서 게이트웨이 주소를 목록에 넣으면 이런 요청이 모두 허용됩니다.
@@ -458,82 +459,10 @@ Assistant에 통합구성요소를 설치하거나 어떤 서비스·장치도 �
 않습니다.
 
 
-## Home Assistant 2026.9 호환성 검증
-
-기존 2026.8 최소 버전 검증은 유지합니다. 2026.9.2 검증은 Python 3.14.7과
-별도 해시 잠금 파일을 사용하며, 실제 서비스나 장치에 연결하지 않습니다.
-`uv==0.12.5`, Node.js 24와 저장소의 잠긴 Pyright 의존성을 사용합니다.
-
-```sh
-uv venv --python 3.14.7 .venv-ha2026.9
-uv pip sync --python .venv-ha2026.9/bin/python --require-hashes requirements-ha2026.9.lock
-npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
-devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.9/bin/python tests_ha/_ha_compat.py tests_ha/conftest.py tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
-.venv-ha2026.9/bin/python -B -m unittest discover -s tests -v
-.venv-ha2026.9/bin/python -B -m unittest discover -s tests_ha -p test_options_flow.py -v
-.venv-ha2026.9/bin/python -B -m unittest discover -s tests_ha -p test_parser_dependency.py -v
-.venv-ha2026.9/bin/python -B -m pytest -p no:cacheprovider --disable-socket --allow-unix-socket -o asyncio_mode=auto tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
-```
-
-가벼운 기존 테스트와 실제 Home Assistant pytest 테스트는 별도 프로세스에서
-실행합니다. 새 pytest 파일은 2026.9 작업에서 명시적으로 타입 검사하며,
-기존 2026.8 환경에 pytest 플러그인을 추가하지 않습니다.
-
-## Home Assistant 2026.10 호환성 검증
-
-기존 검증 환경과 별도로 안정판 Home Assistant 2026.10.0, Python 3.14.7,
-`uv==0.12.5`, Node.js 24를 사용합니다. 새 의존성 입력과 해시 잠금 파일은
-`requirements-ha2026.10.in`, `requirements-ha2026.10.lock`입니다.
-
-테스트 플러그인 `pytest-homeassistant-custom-component==0.13.370`의 메타데이터는
-`homeassistant==2026.10.0b4`를 요구하므로, 단일 코어 버전만 지정한
-`requirements-ha2026.10-overrides.in`으로 안정판을 선택합니다. CI는 설치된
-Python·코어·플러그인 버전을 확인하고 전체 의존성 메타데이터를 검사합니다.
-플러그인의 이 베타 버전 요구와 설치된 안정판 사이의 불일치가 정확히 하나일
-때만 허용하며, 누락된 의존성이나 다른 버전 불일치는 실패로 처리합니다.
-
-의존성 입력을 변경할 때는 같은 도구와 재정의 파일로 잠금을 다시 생성하세요.
-
-```sh
-uv pip compile --python 3.14.7 --generate-hashes --override requirements-ha2026.10-overrides.in requirements-ha2026.10.in -o requirements-ha2026.10.lock
-```
-
-전용 환경에서 `devtools/ha2026_10_typing.py`를 먼저 실행하세요. HA의 런타임
-재노출과 Probatio 별칭을 타입 검사기가 인식하도록, 설치된 소스에서 `.pyi`
-파일 네 개를 생성합니다. 원본 런타임 `.py`와 배포 메타데이터는 해시로
-보호하며, 코어·플러그인·Probatio 버전과 실제 객체의 동일성도 확인합니다.
-다른 가상환경, 예상과 다른 import 구조나 기존 타입 파일은 실패로 처리합니다.
-동일한 생성 결과가 이미 있으면 다시 쓰지 않습니다. 이어지는 가드 테스트는
-임시 파일과 새 프로세스로 실패 조건을 검사합니다. 이 준비는 2026.10 환경에만
-적용되며, 기존 검증 환경과 통합구성요소의 런타임 import는 그대로 유지합니다.
-
-다음 명령은 외부 서비스나 장치에 연결하지 않고, 기존 오프라인 테스트와 실제
-Home Assistant 테스트를 별도 프로세스로 실행합니다. CI는 같은 검사에 위의
-버전 및 메타데이터 검사를 추가합니다.
-
-```sh
-python -m pip install uv==0.12.5
-uv venv --python 3.14.7 .venv-ha2026.10
-uv pip sync --python .venv-ha2026.10/bin/python --require-hashes requirements-ha2026.10.lock
-npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
-.venv-ha2026.10/bin/python -B devtools/ha2026_10_typing.py
-.venv-ha2026.10/bin/python -B -m unittest discover -s devtools -p test_ha2026_10_typing.py -v
-.venv-ha2026.10/bin/python -B -m pytest --collect-only -p no:cacheprovider --disable-socket --allow-unix-socket -o asyncio_mode=auto tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
-devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.10/bin/python
-devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.10/bin/python tests_ha/_ha_compat.py tests_ha/conftest.py tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
-.venv-ha2026.10/bin/python -B -m unittest discover -s tests -v
-.venv-ha2026.10/bin/python -B -m unittest discover -s tests_ha -p test_options_flow.py -v
-.venv-ha2026.10/bin/python -B -m unittest discover -s tests_ha -p test_parser_dependency.py -v
-.venv-ha2026.10/bin/python -B -m pytest -p no:cacheprovider --disable-socket --allow-unix-socket -o asyncio_mode=auto tests_ha/test_setup_lifecycle.py tests_ha/test_card_frontend.py tests_ha/test_fetch_gap.py
-.venv-ha2026.10/bin/ruff check --no-cache custom_components tests tests_ha
-devtools/pyright/node_modules/.bin/pyright --project pyrightconfig.json --pythonpath .venv-ha2026.10/bin/python devtools/ha2026_10_typing.py devtools/test_ha2026_10_typing.py
-.venv-ha2026.10/bin/ruff check --no-cache devtools/ha2026_10_typing.py devtools/test_ha2026_10_typing.py
-```
-
 ## Home Assistant 2026.12 호환성 검증
 
-Home Assistant 2026.12.2와 공식 테스트 플러그인 `pytest-homeassistant==2026.12.2`를
-별도 가상 환경에 설치합니다. 이 환경에는 2026.9와 2026.10 검증에 사용하는
+Home Assistant 2026.12.4와 공식 테스트 플러그인 `pytest-homeassistant==2026.12.4`를
+별도 가상 환경에 설치합니다. 이 환경에는
 `pytest-homeassistant-custom-component`를 설치하지 않습니다.
 
 ```bash
@@ -548,7 +477,7 @@ npm ci --prefix devtools/pyright --ignore-scripts --no-audit --no-fund
 .venv-ha2026.12/bin/python -B - <<'PYTHON'
 import sysconfig
 from pathlib import Path
-from devtools.ha2026_10_typing import VOLUPTUOUS_EXPORTS
+VOLUPTUOUS_EXPORTS = ("Schema", "Required", "Optional", "In", "Marker", "Invalid", "All", "Length", "Coerce", "Range")
 
 stub = Path(sysconfig.get_path("purelib")) / "voluptuous/__init__.pyi"
 stub.write_text(

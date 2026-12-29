@@ -1203,6 +1203,27 @@ async def test_shared_legal_dong_label_carries_humidity_only_within_coordinate_d
     await hass.async_block_till_done()
 
 
+async def test_in_flight_area_selection_cannot_restore_removed_entry(hass, monkeypatch):
+    sensor = "sensor.synthetic_location"
+    hass.states.async_set(sensor, "synthetic", {"Locality": "서울특별시", "Sub Locality": "응암동"})
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: sensor})
+    entry.add_to_hass(hass)
+    api = NWeatherAPI(hass, entry, 1)
+    assert await api.async_select_area() is not None
+    assert entry.entry_id in hass.data[DOMAIN]["remembered_areas"]
+    prepare = api.async_prepare_areas
+
+    async def remove_during_selection():
+        catalog = await prepare()
+        assert await hass.config_entries.async_remove(entry.entry_id)
+        assert entry.entry_id not in hass.data[DOMAIN]["remembered_areas"]
+        return catalog
+
+    monkeypatch.setattr(api, "async_prepare_areas", remove_during_selection)
+    assert await api.async_select_area() is not None
+    assert entry.entry_id not in hass.data[DOMAIN]["remembered_areas"]
+
+
 async def test_setup_retry_uses_remembered_address_until_the_entry_is_removed(hass, monkeypatch):
     location_sensor = "sensor.synthetic_location"
     area = "서울특별시 응암동"

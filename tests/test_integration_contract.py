@@ -295,7 +295,7 @@ def install_home_assistant_shims() -> None:
     ):
         setattr(weather, name, value)
     _set_attributes(sensor, SensorDeviceClass=types.SimpleNamespace(
-        TEMPERATURE="temperature", HUMIDITY="humidity", PM25="pm25"
+        TEMPERATURE="temperature", HUMIDITY="humidity", PM10="pm10", PM25="pm25"
     ))
     _set_attributes(const, UnitOfTemperature=types.SimpleNamespace(CELSIUS="°C"))
     _set_attributes(const, UnitOfDensity=types.SimpleNamespace(
@@ -404,6 +404,10 @@ class IntegrationContractTest(unittest.TestCase):
         manifest = (INTEGRATION / "manifest.json").read_text(encoding="utf-8")
         self.assertIn('"domain": "naver_weather_custom"', manifest)
         self.assertIn("custom_components/naver_weather_custom/", (REPOSITORY / "README.md").read_text(encoding="utf-8"))
+
+    def test_dust_device_classes_match_particle_sizes(self):
+        self.assertEqual(const_module.NDUST[4], const_module.SensorDeviceClass.PM10)
+        self.assertEqual(const_module.UDUST[4], const_module.SensorDeviceClass.PM25)
 
     def test_api_cold_fields_are_safe_before_first_refresh(self):
         entry = FakeEntry()

@@ -22,7 +22,7 @@ DEVICE_UPDATE = "update"
 DEVICE_REG = "register"
 DEVICE_UNREG = "unregister"
 
-SW_VERSION = "2.5.3-0.19"
+SW_VERSION = "2.5.3-0.20"
 BSE_URL = "https://search.naver.com/search.naver?query={}"
 
 # area
@@ -125,7 +125,7 @@ UV = ["TodayUV", "자외선지수", "", "mdi:weather-sunny-alert", ""]
 UV_GRADE = ["TodayUVGrade", "자외선등급", "", "mdi:weather-sunny-alert", ""]
 
 UDUST = ["UltraFineDust", "초미세먼지", UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, "mdi:blur-linear",SensorDeviceClass.PM25]
-NDUST = ["FineDust", "미세먼지", UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, "mdi:blur", SensorDeviceClass.PM25]
+NDUST = ["FineDust", "미세먼지", UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, "mdi:blur", SensorDeviceClass.PM10]
 UDUST_GRADE = ["UltraFineDustGrade", "초미세먼지등급", "", "mdi:blur-linear", ""]
 NDUST_GRADE = ["FineDustGrade", "미세먼지등급", "", "mdi:blur", ""]
 
