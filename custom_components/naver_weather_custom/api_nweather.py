@@ -676,6 +676,10 @@ class NWeatherAPI:
 
     @_last_location_area.setter
     def _last_location_area(self, area: str) -> None:
+        config_entries = getattr(self.hass, "config_entries", None)
+        get_entry = getattr(config_entries, "async_get_entry", None)
+        if callable(get_entry) and get_entry(self.entry.entry_id) is None:
+            return
         domain_data = self.hass.data.setdefault(DOMAIN, {})
         domain_data.setdefault("remembered_areas", {})[self.entry.entry_id] = area
 
@@ -1190,14 +1194,10 @@ class NWeatherAPI:
                         # 내일 오전온도
                         tomorrowMTemp = low
 
-                        # 내일 오전상태
-                        rain_a = rainRaw[1].text
-
-                        # 내일 오후온도
                         tomorrowATemp = high
-
-                        # 내일 오후상태
-                        tomorrowAState = cell_w[1].text
+                        if len(cell_w) == 2 and all(label.text.strip() for label in cell_w):
+                            tomorrowMState = cell_w[0].text
+                            tomorrowAState = cell_w[1].text
 
                 except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                     continue

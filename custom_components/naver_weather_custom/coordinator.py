@@ -85,7 +85,6 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
 
     async def _async_update_data(self) -> dict[str, object]:
         """Refresh the API payload and expose it to all subscribed entities."""
-        self.update_interval = UPDATE_INTERVAL
         self._refresh_starts += 1
         started = self._refresh_starts
         fetch: _FetchState | None = self.hass.data.get(f"{DOMAIN}_fetch")
@@ -114,6 +113,8 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                         and monotonic() < fetch.last_end + FETCH_GAP
                     ):
                         continue
+                    if self._committed_start > started:
+                        return self.data
                     if is_current_location and area is None:
                         selection = await self.api.async_select_area()
                         if self._fetch_shutdown:
@@ -123,7 +124,7 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                                 self.logger.debug(
                                     "위치 센서의 위치 정보를 기다리는 동안 현재 데이터를 유지합니다.",
                                 )
-                                if self._committed_start < started:
+                                if self._committed_start < started and self._refresh_starts == started:
                                     self.update_interval = _LOCATION_RETRY_INTERVAL
                                     self._retaining_data = True
                                 return self.data
@@ -152,21 +153,24 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
                         self._first_refresh = False
                     break
         except Exception:
-            if self._committed_start > started:
-                # A refresh that started later already committed a payload.
+            if self._committed_start > started or self._refresh_starts > started:
                 raise
             if is_current_location:
                 self.update_interval = _LOCATION_RETRY_INTERVAL
                 self._failed_coordinate_area = coordinate_area
                 if coordinate_area is not None and coordinate_area != self.coordinate_area:
                     self.last_good_refresh = None
+            else:
+                self.update_interval = UPDATE_INTERVAL
             self._retaining_data = True
             # HA notifies entities only on the first of consecutive failures;
             # tell them if the retained payload becomes unavailable during those failures.
             if not self.has_recent_data and (not is_current_location or not self.last_update_success):
                 self.async_update_listeners()
             raise
-        self._committed_start = max(self._committed_start, started)
+        if self._committed_start > started:
+            return self.data
+        self._committed_start = started
         self.last_good_refresh = monotonic()
         self.last_location_method = method
         self.coordinate_area = coordinate_area

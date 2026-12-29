@@ -438,6 +438,38 @@ class ParserDependencyTest(unittest.TestCase):
             asyncio.run(check())
         """))
 
+    def test_tomorrow_weather_labels_require_a_complete_weekly_row(self) -> None:
+        self._run_update("""
+            async def check():
+                cell = (
+                    '<span><i class="wt_icon ico_wt1">{label}</i>'
+                    '<span class="weather_left"><span class="rainfall">10%</span></span></span>'
+                )
+                morning = cell.format(label='<span>맑음</span>')
+                afternoon = cell.format(label='<span>흐림</span>')
+                weekly = (
+                    '<div class="weekly_forecast_area _toggle_panel"><ul>'
+                    '<li class="week_item"><div><div class="cell_date"><span>'
+                    '<strong class="day">오늘</strong></span></div></div></li>'
+                    '<li class="week_item"><div><div class="cell_date"><span>'
+                    '<strong class="day">내일</strong><span class="date">1.1.</span></span></div>'
+                    '<div class="cell_weather">{cells}</div>'
+                    '<span class="lowest">10°</span><span class="highest">20°</span>'
+                    '</div></li></ul></div>'
+                )
+                with TemporaryDirectory() as directory:
+                    client, _ = make_entities(directory)
+                    for markup, expected in [
+                        (weekly.format(cells=morning + afternoon), ("맑음", "흐림")),
+                        (weekly.format(cells=cell.format(label="") + afternoon), ("-", "-")),
+                        ("", ("-", "-")),
+                    ]:
+                        await update_from_markup(client, weather_markup() + markup, air_markup())
+                        assert (client.result[api.TOMORROW_AM[0]], client.result[api.TOMORROW_PM[0]]) == expected
+
+            asyncio.run(check())
+        """)
+
     def test_summary_probability_average_uses_first_twelve_valid_count(self) -> None:
         self._run_update("""
             async def check():

@@ -1,6 +1,6 @@
 """Support for Naver Weather Sensors."""
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from homeassistant.components.weather import (
     ATTR_FORECAST_CONDITION,
@@ -37,8 +37,6 @@ from .const import (
 from .nweather_device import NWeatherDevice
 
 _LOGGER = logging.getLogger(__name__)
-
-SCAN_INTERVAL = timedelta(minutes=10)
 
 
 def _forecast_datetime(value) -> str | None:
@@ -302,11 +300,6 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
         """
         return self._forecast_hour(WeatherEntityFeature.FORECAST_HOURLY)
         
-    @property
-    def forecast(self) -> list[Forecast] | None:
-        """Return the forecast."""
-        return self._forecast(WeatherEntityFeature.FORECAST_DAILY)
-
     def _forecast(self, feature) -> list[Forecast] | None:
         return build_daily_forecast(self.api, feature == WeatherEntityFeature.FORECAST_TWICE_DAILY)
 
