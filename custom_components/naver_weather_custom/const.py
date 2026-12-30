@@ -22,7 +22,7 @@ DEVICE_UPDATE = "update"
 DEVICE_REG = "register"
 DEVICE_UNREG = "unregister"
 
-SW_VERSION = "2.5.3-0.20"
+SW_VERSION = "2.5.3.20"
 BSE_URL = "https://search.naver.com/search.naver?query={}"
 
 # area
