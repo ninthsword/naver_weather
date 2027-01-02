@@ -147,7 +147,12 @@ def _sync_fixed_metadata(hass: HomeAssistant, entry: ConfigEntry, api: API, cata
     registry = dr.async_get(hass)
     identity = (DOMAIN, api.entity_key)
     configuration_url = api.configuration_url
-    generated_names = (f"{api.brand_name} {api.entity_key}", f"{api.brand_name} {DEFAULT_AREA}")
+    generated_names = {
+        f"{api.brand_name} {api.entity_key}", f"{api.brand_name} {DEFAULT_AREA}",
+        api.entity_key, DEFAULT_AREA, _FALLBACK_TITLE,
+    }
+    if area := api.area:
+        generated_names.add(f"{api.brand_name} {area}")
     for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
         if identity not in device.identifiers:
             continue
@@ -159,7 +164,7 @@ def _sync_fixed_metadata(hass: HomeAssistant, entry: ConfigEntry, api: API, cata
 async def async_setup_entry(hass: HomeAssistant, entry: NWeatherConfigEntry) -> bool:
     """Set up naver_weather from a config entry."""
     get_domain_data(hass)
-    api = API(hass, entry, len(hass.config_entries.async_entries(DOMAIN)))
+    api = API(hass, entry)
     catalog = await api.async_prepare_areas()
     if api.location_entity is None:
         _sync_fixed_metadata(hass, entry, api, catalog)

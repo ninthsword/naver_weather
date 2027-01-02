@@ -29,7 +29,7 @@ SECOND_AREA = "서울특별시 중구 소공동"
 COMPANION_SENSOR = "sensor.synthetic_companion_location"
 COMPANION_ADDRESS = {"Locality": "서울특별시", "Sub Locality": "중구"}
 MOVED_ADDRESS = {"Locality": "서울특별시", "Sub Locality": "종로구"}
-DEVICE = f"Naver Weather Custom {AREA} 날씨"
+DEVICE = AREA
 SENSORS = ("현재온도", "미세먼지", "자외선등급")
 UNRELATED_ROW = "강수확률"  # visible in the entity list until the search filters it out
 WAIT_MS = 30_000
@@ -244,7 +244,7 @@ def steps(page: Page, base: str, shots: Shots) -> None:
     finish.click()
 
     page.goto(base + "/config/integrations/integration/naver_weather_custom")
-    see_text(page, "1개 기기", "Naver Weather Custom integration page")
+    see_text(page, "1개 서비스", "Naver Weather Custom integration page")
     shots.take(page, "06-integration")
 
     screen = "options flow"
@@ -294,7 +294,7 @@ def add_second_entry(page: Page, base: str) -> None:
     see(today, "주간예보에 오늘날씨 포함", screen)
     today.first.click()
     page.get_by_role("button", name=re.compile("^(확인|제출)$")).click()
-    see_field_value(page, "기기 이름", f"Naver Weather Custom {SECOND_AREA} 날씨", screen)
+    see_field_value(page, "기기 이름", SECOND_AREA, screen)
     page.get_by_role("button", name="건너뛰고 완료").click()
 
 
@@ -307,7 +307,7 @@ def weather_ids(page: Page) -> list[str]:
             const ids = areas.map((area) => Object.keys(hass.entities).find((id) => {
                 const entry = hass.entities[id];
                 return id.startsWith("weather.") && entry.platform === "naver_weather_custom"
-                    && hass.devices[entry.device_id]?.name === `Naver Weather Custom ${area} 날씨`
+                    && hass.devices[entry.device_id]?.name === area
                     && hass.states[id]?.state === "sunny";
             }));
             return ids.every(Boolean) ? ids : null;
@@ -597,13 +597,13 @@ def verify_cards(page: Page, width: int, shots: Shots, start_date: date, second_
     see(current.get_by_text(f"{SECOND_AREA} · 검증시 검증2동", exact=True), SECOND_AREA, "card A")
     # HA's more-info dialog heads every entity of the integration with its device name.
     more_info = page.locator("ha-more-info-dialog")
-    dialog = more_info.get_by_text(re.compile("Naver Weather Custom"))
-    unseen(dialog, "more-info dialog", "card A after mouse swipe")
+    any_dialog = more_info.get_by_text(re.compile(f"{re.escape(AREA)}|{re.escape(SECOND_AREA)}"))
+    unseen(any_dialog, "more-info dialog", "card A after mouse swipe")
     shots.card(card_a, f"card-a-second-{width}")
     verify_hourly_page(page, current, hourly,
                        (lambda: shots.card(card_a, "card-a-drag-hourly-390")) if phone else None)
     # A more-info dialog that renders late after the swipe would show up by now.
-    unseen(dialog, "more-info dialog", "card A after hourly page drag")
+    unseen(any_dialog, "more-info dialog", "card A after hourly page drag")
     shots.card(card_a, f"card-a-hourly-page-2-{width}")
 
     daily_a = card_a.locator(".daily-list")
@@ -624,10 +624,10 @@ def verify_cards(page: Page, width: int, shots: Shots, start_date: date, second_
     temperature(current, "21.5°", "card A after location dot")
 
     humidity.click()
-    see(dialog, "Naver Weather Custom", "more-info dialog")
+    see(more_info.get_by_text(AREA), AREA, "more-info dialog")
     see(more_info.get_by_text("현재습도"), "현재습도", "more-info dialog")
     page.keyboard.press("Escape")
-    unseen(dialog, "more-info dialog", "card A after closing more-info")
+    unseen(any_dialog, "more-info dialog", "card A after closing more-info")
 
     button_hourly = card_b.locator(".hourly-grid")
     temperature(button_hourly, "21.0°", "card B")
@@ -755,7 +755,7 @@ def add_current_location(page: Page) -> str:
             return Object.keys(hass?.entities ?? {}).find((id) => {
                 const entry = hass.entities[id];
                 return id.startsWith("weather.") && entry.platform === "naver_weather_custom"
-                    && hass.devices?.[entry.device_id]?.name === "Naver Weather Custom 현재 위치"
+                    && hass.devices?.[entry.device_id]?.name === "현재 위치"
                     && hass.states[id]?.state === "sunny";
             });
         }""",

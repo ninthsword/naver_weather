@@ -79,6 +79,7 @@ async def test_frontend_registration_failure_keeps_setup_available(hass, monkeyp
 
 async def _setup_entry(hass, area, *, location_entity=None, update=None):
     async def synthetic(api, area: str | None = None, _coordinate_area: str | None = None):
+        api.weathertype = "wt1"
         api.result = {NOW_TEMP[0]: "21.5", "Condition": "sunny", LOCATION[0]: "검증시 검증구"}
 
     data = {CONF_AREA: area, CONF_TODAY: True}
@@ -120,7 +121,11 @@ async def test_card_entities_use_registry_identity_for_fixed_and_current_locatio
         for msg_id, (entry, prefix) in enumerate(
             ((fixed, "검증동 날씨"), (current, f"location_{current.entry_id}")), start=1,
         ):
-            reply = await _lookup(client, _weather_id(hass, entry), msg_id)
+            weather_id = _weather_id(hass, entry)
+            weather = hass.states.get(weather_id)
+            assert weather is not None and weather.attributes["weathertype"] == "wt1"
+            assert weather.attributes["attribution"] == "Weather forecast from Naver"
+            reply = await _lookup(client, weather_id, msg_id)
             expected = {
                 key: registry.async_get_entity_id("sensor", DOMAIN, f"{prefix}:{key}")
                 for key in (*WEATHER_INFO, "ForecastHourly", "ForecastDaily")

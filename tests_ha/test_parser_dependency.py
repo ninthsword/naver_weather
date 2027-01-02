@@ -135,10 +135,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from custom_components.naver_weather_custom.const import (
-    BSE_URL, DOMAIN, NDUST, NOW_TEMP, RAIN_PERCENT, UDUST, WEATHER_INFO, WIND_DIR,
+    BSE_URL, DOMAIN, NDUST, NOW_TEMP, RAIN_PERCENT, UDUST, WIND_DIR,
 )
 from custom_components.naver_weather_custom.coordinator import NWeatherDataUpdateCoordinator
-from custom_components.naver_weather_custom.sensor import NWeatherSensor
+from custom_components.naver_weather_custom.sensor import SENSOR_DESCRIPTIONS, NWeatherSensor
 
 
 AREA = "서울특별시 중구 명동"
@@ -198,11 +198,11 @@ def make_entities(directory):
         unique_id="synthetic-weather", discovery_keys=MappingProxyType({}),
         subentries_data=None,
     )
-    client = api.NWeatherAPI(hass, entry, 1)
+    client = api.NWeatherAPI(hass, entry)
     coordinator = NWeatherDataUpdateCoordinator(hass, client, entry)
     entities = {
-        key: NWeatherSensor(WEATHER_INFO[key], client, coordinator)
-        for key in (NDUST[0], UDUST[0], NOW_TEMP[0], RAIN_PERCENT[0], WIND_DIR[0])
+        desc.key: NWeatherSensor(desc, client, coordinator)
+        for desc in SENSOR_DESCRIPTIONS
     }
     assert all(isinstance(entity, CoordinatorEntity) for entity in entities.values())
     return client, entities
@@ -221,7 +221,7 @@ def browser_client(directory):
         unique_id="synthetic-browser-weather", discovery_keys=MappingProxyType({}),
         subentries_data=None,
     )
-    return api.NWeatherAPI(hass, entry, 1)
+    return api.NWeatherAPI(hass, entry)
 
 
 def browser_reply(markup, status=200):
@@ -465,6 +465,9 @@ class ParserDependencyTest(unittest.TestCase):
                         ("", ("-", "-")),
                     ]:
                         await update_from_markup(client, weather_markup() + markup, air_markup())
+                        if not markup:
+                            assert client.result[api.TOMORROW_MIN[0]] is None
+                            assert client.result[api.TOMORROW_MAX[0]] is None
                         assert (client.result[api.TOMORROW_AM[0]], client.result[api.TOMORROW_PM[0]]) == expected
 
             asyncio.run(check())
@@ -491,7 +494,7 @@ class ParserDependencyTest(unittest.TestCase):
                     for probabilities, expected in cases:
                         await update_from_markup(client, weather_markup(probabilities), "")
                         result = client.result[RAIN_PERCENT[0]]
-                        state = entities[RAIN_PERCENT[0]].state
+                        state = entities[RAIN_PERCENT[0]].native_value
                         if expected is None:
                             assert result is None and state is None, (probabilities, result, state)
                         else:
@@ -516,9 +519,9 @@ class ParserDependencyTest(unittest.TestCase):
                         for key, expected in ((NDUST[0], fine), (UDUST[0], ultrafine)):
                             assert client.result[key] == expected, (key, client.result[key])
                             expected_state = int(expected) if expected is not None else None
-                            assert entities[key].state == expected_state, (key, entities[key].state)
+                            assert entities[key].native_value == expected_state, (key, entities[key].native_value)
                     await update_from_markup(client, weather_markup(), "")
-                    assert all(entities[key].state is None for key in (NDUST[0], UDUST[0]))
+                    assert all(entities[key].native_value is None for key in (NDUST[0], UDUST[0]))
             asyncio.run(check())
         """)
 
@@ -601,18 +604,29 @@ class ParserDependencyTest(unittest.TestCase):
                     sensor = entities[NOW_TEMP[0]]
                     for temperature in ("-2.5", "-1", "0", "3.5"):
                         await update_from_markup(client, weather_markup(temperature=temperature), "")
-                        expected = 0 if temperature == "0" else temperature
-                        assert sensor.state == expected, (temperature, sensor.state)
+                        expected = float(temperature)
+                        assert sensor.native_value == expected, (temperature, sensor.native_value)
                     for value, expected in (
                         (None, None), (0, 0), (0.0, 0.0), (-2.5, -2.5),
-                        ("0", 0), ("12", 12), ("-2", "-2"), ("2.5", "2.5"),
-                        ("맑음", "맑음"), ("", ""), ("²", "²"),
+                        ("0", 0), ("12", 12), ("-4", -4), ("21.0", 21.0),
+                        ("맑음", None), ("", None), ("²", None), ("-", None),
+                        (True, None), (float("nan"), None), (float("inf"), None),
+                        ("+.5", 0.5), ("1.", 1.0), ("1e2", None), ("9" * 5000, None),
                     ):
                         client.result[NOW_TEMP[0]] = value
-                        assert sensor.state == expected, (value, sensor.state)
-                        assert type(sensor.state) is type(expected), (value, sensor.state)
+                        assert sensor.native_value == expected, (value, sensor.native_value)
+                        assert type(sensor.native_value) is type(expected), (value, sensor.native_value)
+                    for value, expected in (("0", 0), ("1.5", 1.5), ("1.5mm", 1.5),
+                                            (" 1 MM/H ", 1), ("1mm 미만", None), ("-", None)):
+                        client.result["Rainfall"] = value
+                        assert entities["Rainfall"].native_value == expected
+                    for value in (REFERENCE, REFERENCE.isoformat(), REFERENCE.replace(tzinfo=None),
+                                  "2026-01-01T00:00:00", "invalid", None):
+                        client.result["publicTimeH"] = value
+                        expected = REFERENCE if value in (REFERENCE, REFERENCE.isoformat()) else None
+                        assert entities["publicTimeH"].native_value == expected
                     del client.result[NOW_TEMP[0]]
-                    assert sensor.state is None
+                    assert sensor.native_value is None
             asyncio.run(check())
         """)
 
@@ -624,7 +638,7 @@ class ParserDependencyTest(unittest.TestCase):
                     for direction, expected in (("|", None), ("북서", "북서"), ("남동", "남동")):
                         await update_from_markup(client, weather_markup(direction=direction), "")
                         assert client.result[WIND_DIR[0]] == expected
-                        assert entities[WIND_DIR[0]].state == expected
+                        assert entities[WIND_DIR[0]].native_value == expected
             asyncio.run(check())
         """)
 

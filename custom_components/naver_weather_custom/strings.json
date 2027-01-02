@@ -54,5 +54,108 @@
     "error": {
       "invalid_browser_url": "Enter an HTTP or HTTPS service address without a path, credentials, query or fragment."
     }
+  },
+  "entity": {
+    "sensor": {
+      "location_info": {
+        "name": "Location"
+      },
+      "weather_cast": {
+        "name": "Weather summary"
+      },
+      "now_temp": {
+        "name": "Current temperature"
+      },
+      "today_min_temp": {
+        "name": "Today's low"
+      },
+      "today_max_temp": {
+        "name": "Today's high"
+      },
+      "today_feel_temp": {
+        "name": "Feels like"
+      },
+      "humidity": {
+        "name": "Humidity"
+      },
+      "wind_speed": {
+        "name": "Wind speed"
+      },
+      "wind_bearing": {
+        "name": "Wind direction"
+      },
+      "rainfall": {
+        "name": "Rainfall rate"
+      },
+      "today_uv_grade": {
+        "name": "UV index category"
+      },
+      "ultra_fine_dust": {
+        "name": "PM2.5"
+      },
+      "fine_dust": {
+        "name": "PM10"
+      },
+      "ultra_fine_dust_grade": {
+        "name": "PM2.5 rating"
+      },
+      "fine_dust_grade": {
+        "name": "PM10 rating"
+      },
+      "ozon_grade": {
+        "name": "Ozone"
+      },
+      "co_grade": {
+        "name": "Carbon monoxide"
+      },
+      "so2_grade": {
+        "name": "Sulfur dioxide"
+      },
+      "no2_grade": {
+        "name": "Nitrogen dioxide"
+      },
+      "cai_grade": {
+        "name": "Air quality"
+      },
+      "tomorrow_pm_state": {
+        "name": "Tomorrow afternoon conditions"
+      },
+      "tomorrow_max_temp": {
+        "name": "Tomorrow's high"
+      },
+      "tomorrow_am_state": {
+        "name": "Tomorrow morning conditions"
+      },
+      "tomorrow_min_temp": {
+        "name": "Tomorrow's low"
+      },
+      "rainy_start": {
+        "name": "Rain start today"
+      },
+      "rainy_start_tmr": {
+        "name": "Rain start today or tomorrow"
+      },
+      "rain_percent": {
+        "name": "Chance of rain"
+      },
+      "now_weather": {
+        "name": "Current conditions"
+      },
+      "public_time_c": {
+        "name": "Current conditions and one-hour forecast issued"
+      },
+      "public_time_h": {
+        "name": "Hourly forecast issued"
+      },
+      "public_time_w": {
+        "name": "Weekly forecast issued"
+      },
+      "forecast_hourly": {
+        "name": "Hourly forecast"
+      },
+      "forecast_daily": {
+        "name": "Daily forecast"
+      }
+    }
   }
 }

@@ -646,11 +646,10 @@ def has_usable_weather(
 class NWeatherAPI:
     """NWeather API."""
 
-    def __init__(self, hass, entry, count):
+    def __init__(self, hass, entry):
         """Initialize the NWeather API.."""
         self.hass = hass
         self.entry = entry
-        self.count = count
         self.result = {}
         self.result_area: str | None = None
         self.result_coordinate_area: str | None = None
@@ -719,8 +718,7 @@ class NWeatherAPI:
     @property
     def device_name(self) -> str:
         """Generate a device name without exposing the legacy identifier."""
-        name = "현재 위치" if self.location_entity is not None else self.area or DEFAULT_AREA
-        return f"{self.brand_name} {name}"
+        return "현재 위치" if self.location_entity is not None else self.fixed_area or "네이버 날씨"
 
     @property
     def area(self) -> str | None:
@@ -791,16 +789,6 @@ class NWeatherAPI:
         if not isinstance(raw, str) or raw == DEFAULT_AREA:
             return DEFAULT_AREA
         return f"{raw} 날씨"
-
-    def set_data(self, name, value):
-        """Set entry data."""
-        self.hass.config_entries.async_update_entry(
-            entry=self.entry, data={**self.entry.data, name: value}
-        )
-
-    def get_data(self, name, default=False):
-        """Get entry data."""
-        return self.entry.data.get(name, default)
 
     @property
     def today(self):
@@ -1089,9 +1077,9 @@ class NWeatherAPI:
                         rainyStartTmr = time_text
 
             # 내일 오전/오후 온도와 상태
-            tomorrowMTemp = "-"
+            tomorrowMTemp = None
             tomorrowMState = "-"
-            tomorrowATemp = "-"
+            tomorrowATemp = None
             tomorrowAState = "-"
 
             weekly = soup.find("div", {"class": "weekly_forecast_area _toggle_panel"})

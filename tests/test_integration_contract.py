@@ -7,7 +7,9 @@ import json
 import sys
 import types
 import unittest
+from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -110,7 +112,7 @@ def install_home_assistant_shims() -> None:
     _set_attributes(homeassistant, exceptions=exceptions)
     _set_attributes(helpers, update_coordinator=update_coordinator)
     _set_attributes(helpers, device_registry=device_registry, entity_registry=entity_registry)
-    _set_attributes(device_registry, DeviceInfo=dict)
+    _set_attributes(device_registry, DeviceInfo=dict, DeviceEntryType=types.SimpleNamespace(SERVICE="service"))
     _set_attributes(components, frontend=frontend, http=http, websocket_api=websocket_api)
     _set_attributes(frontend, add_extra_js_url=Mock())
     _set_attributes(http, server=http_server)
@@ -278,7 +280,10 @@ def install_home_assistant_shims() -> None:
         def state(self):
             return getattr(self, "condition", None)
 
-    _set_attributes(weather, WeatherEntity=WeatherEntity)
+    class SingleCoordinatorWeatherEntity(CoordinatorEntity, WeatherEntity):
+        pass
+
+    _set_attributes(weather, WeatherEntity=WeatherEntity, SingleCoordinatorWeatherEntity=SingleCoordinatorWeatherEntity)
     _set_attributes(weather, DOMAIN="weather")
     _set_attributes(weather, Forecast=dict)
     _set_attributes(weather, WeatherEntityFeature=types.SimpleNamespace(
@@ -314,9 +319,32 @@ def install_home_assistant_shims() -> None:
         ("ATTR_FORECAST_WIND_SPEED", "wind_speed"),
     ):
         setattr(weather, name, value)
-    _set_attributes(sensor, SensorDeviceClass=types.SimpleNamespace(
-        TEMPERATURE="temperature", HUMIDITY="humidity", PM10="pm10", PM25="pm25"
-    ))
+    class SensorDeviceClass(StrEnum):
+        TEMPERATURE = "temperature"
+        HUMIDITY = "humidity"
+        PM10 = "pm10"
+        PM25 = "pm25"
+        WIND_SPEED = "wind_speed"
+        PRECIPITATION_INTENSITY = "precipitation_intensity"
+        TIMESTAMP = "timestamp"
+
+    @dataclass(frozen=True, kw_only=True)
+    class SensorEntityDescription:
+        key: str
+        translation_key: str
+        icon: str
+        device_class: SensorDeviceClass | None = None
+        native_unit_of_measurement: str | None = None
+        suggested_unit_of_measurement: str | None = None
+        suggested_display_precision: int | None = None
+        state_class: str | None = None
+        entity_category: str | None = None
+
+    _set_attributes(sensor, SensorDeviceClass=SensorDeviceClass, SensorEntity=type("SensorEntity", (Entity,), {}),
+                    SensorEntityDescription=SensorEntityDescription,
+                    SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"))
+    _set_attributes(const, EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"))
+    _set_attributes(_module("homeassistant.helpers.typing"), StateType=str | int | float | None)
     _set_attributes(const, UnitOfTemperature=types.SimpleNamespace(CELSIUS="°C"))
     _set_attributes(const, UnitOfDensity=types.SimpleNamespace(
         MICROGRAMS_PER_CUBIC_METER="µg/m³"
@@ -348,6 +376,7 @@ const_module = importlib.import_module("custom_components.naver_weather_custom.c
 area_module = importlib.import_module("custom_components.naver_weather_custom.query_area")
 weather_module = importlib.import_module("custom_components.naver_weather_custom.weather")
 sensor_module = importlib.import_module("custom_components.naver_weather_custom.sensor")
+DESCRIPTIONS = {d.key: d for d in (*sensor_module.SENSOR_DESCRIPTIONS, *sensor_module.FORECAST_DESCRIPTIONS)}
 integration_module = importlib.import_module("custom_components.naver_weather_custom")
 
 
@@ -441,7 +470,7 @@ class IntegrationContractTest(unittest.TestCase):
 
     def test_api_cold_fields_are_safe_before_first_refresh(self):
         entry = FakeEntry()
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
         self.assertEqual(api.result, {})
         self.assertEqual(api.forecast, [])
         self.assertEqual(api.forecast_hour, [])
@@ -521,7 +550,7 @@ class IntegrationContractTest(unittest.TestCase):
     @patch.object(coordinator_module, "FETCH_GAP", 0)
     def test_single_ten_minute_coordinator_reports_later_failure(self):
         entry = FakeEntry()
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
         calls = 0
 
         async def update():
@@ -546,7 +575,7 @@ class IntegrationContractTest(unittest.TestCase):
     @patch.object(coordinator_module, "FETCH_GAP", 0)
     def test_failed_refreshes_keep_last_good_data_for_one_hour(self):
         entry = FakeEntry()
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
         fail = False
 
         async def update():
@@ -605,14 +634,13 @@ class IntegrationContractTest(unittest.TestCase):
         class ConcreteDevice(device_module.NWeatherDevice):
             pass
 
-        api = api_module.NWeatherAPI(FakeHass(), FakeEntry("서울"), 1)
+        api = api_module.NWeatherAPI(FakeHass(), FakeEntry("서울"))
         coordinator = types.SimpleNamespace(
             last_update_success=True, has_recent_data=False
         )
-        device = ConcreteDevice(["Metric", "측정값", "", ""], api, coordinator)
+        device = ConcreteDevice(api, coordinator, "Metric")
 
         self.assertIs(device.api, api)
-        self.assertEqual(device.area, "서울 날씨")
         self.assertIs(device.coordinator, coordinator)
         self.assertTrue(device.available)
         self.assertEqual(device.unique_id, "서울 날씨:Metric")
@@ -628,7 +656,7 @@ class IntegrationContractTest(unittest.TestCase):
 
     def test_first_refresh_failure_remains_an_error(self):
         entry = FakeEntry()
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
 
         async def update():
             raise RuntimeError("fixture cold-start failure")
@@ -645,7 +673,7 @@ class IntegrationContractTest(unittest.TestCase):
 
     def _restore_case(self, stored):
         entry = FakeEntry()
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
 
         async def update():
             raise RuntimeError("fixture refused")
@@ -657,7 +685,7 @@ class IntegrationContractTest(unittest.TestCase):
 
     def test_successful_refresh_stores_a_recoverable_payload(self):
         entry = FakeEntry()
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
         moment = datetime(2026, 11, 11, 13, 0, tzinfo=api_module.KST)
 
         async def update():
@@ -756,7 +784,7 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertIn("entry.runtime_data = NWeatherRuntimeData", init_source)
         self.assertIn("CoordinatorEntity", device_source)
         self.assertIn("self.coordinator.last_update_success", device_source)
-        self.assertIn("return False", device_source)
+        self.assertNotIn("def should_poll", device_source)
         self.assertNotIn("await self.api.update()", device_source)
         self.assertIn("config_entry.runtime_data", sensor_source)
         self.assertIn("config_entry.runtime_data", weather_source)
@@ -820,7 +848,7 @@ class IntegrationContractTest(unittest.TestCase):
 
     def test_browser_address_is_read_from_current_options(self):
         entry = FakeEntry()
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
         self.assertEqual(api.browser_url, "")
         for address in ("http://browser.invalid:8765", "https://browser.invalid"):
             entry.options["browser_url"] = address
@@ -833,7 +861,7 @@ class IntegrationContractTest(unittest.TestCase):
     def test_browser_helper_success_failure_cleanup_and_private_logs(self):
         entry = FakeEntry()
         entry.options["browser_url"] = "http://browser.invalid:8765"
-        api = api_module.NWeatherAPI(FakeHass(), entry, 1)
+        api = api_module.NWeatherAPI(FakeHass(), entry)
         url = "https://search.naver.com/search.naver?query=private-area"
         response = Mock(status=200, text=AsyncMock(return_value="<html>weather</html>"))
         session = Mock(get=AsyncMock(return_value=response))
@@ -900,10 +928,10 @@ class IntegrationContractTest(unittest.TestCase):
                     self.assertEqual(result["data"], {"today": False, **({"browser_url": expected} if expected else {})})
 
     def test_legacy_today_default_and_explicit_values_are_preserved(self):
-        legacy = api_module.NWeatherAPI(FakeHass(), FakeEntry(), 1)
+        legacy = api_module.NWeatherAPI(FakeHass(), FakeEntry())
         self.assertTrue(legacy.today)
-        self.assertFalse(api_module.NWeatherAPI(FakeHass(), FakeEntry(today=False), 1).today)
-        self.assertTrue(api_module.NWeatherAPI(FakeHass(), FakeEntry(today=True), 1).today)
+        self.assertFalse(api_module.NWeatherAPI(FakeHass(), FakeEntry(today=False)).today)
+        self.assertTrue(api_module.NWeatherAPI(FakeHass(), FakeEntry(today=True)).today)
 
         for expected in (True, False):
             options = _options_flow(FakeEntry(today=expected))
@@ -923,8 +951,8 @@ class IntegrationContractTest(unittest.TestCase):
     def test_existing_identity_constants_are_unchanged(self):
         self.assertEqual(const_module.DOMAIN, "naver_weather_custom")
         device_source = (INTEGRATION / "nweather_device.py").read_text(encoding="utf-8")
-        self.assertIn('return self.area + ":" + self.device[0]', device_source)
-        self.assertIn("identifiers={(DOMAIN, self.area)}", device_source)
+        self.assertIn('self._attr_unique_id = f"{api.entity_key}:{unique_suffix}"', device_source)
+        self.assertIn("identifiers={(DOMAIN, api.entity_key)}", device_source)
         self.assertNotIn('"connections"', device_source)
 
     def test_entities_use_native_shared_device_info_without_identity_drift(self):
@@ -934,20 +962,16 @@ class IntegrationContractTest(unittest.TestCase):
                 const_module.WEATHER_INFO
             )
         )
-        api = api_module.NWeatherAPI(FakeHass(), FakeEntry("서울"), 1)
+        api = api_module.NWeatherAPI(FakeHass(), FakeEntry("서울"))
         coordinator = types.SimpleNamespace(last_update_success=True)
         entities = [
             sensor_module.NWeatherSensor(
-                const_module.WEATHER_INFO["NowTemp"], api, coordinator
+                DESCRIPTIONS["NowTemp"], api, coordinator
             ),
             sensor_module.NWeatherSensor(
-                const_module.WEATHER_INFO["Humidity"], api, coordinator
+                DESCRIPTIONS["Humidity"], api, coordinator
             ),
-            weather_module.NWeatherMain(
-                ["Naver Weather Custom", "네이버날씨Custom", "", ""],
-                api,
-                coordinator,
-            ),
+            weather_module.NWeatherMain(api, coordinator),
         ]
         expected_ids = {
             "서울 날씨:NowTemp",
@@ -964,9 +988,9 @@ class IntegrationContractTest(unittest.TestCase):
             self.assertIs(entity.device_info, entity._attr_device_info)
             self.assertNotIn("connections", entity.device_info)
             self.assertEqual(entity.device_info["manufacturer"], api.brand_name)
-            self.assertEqual(entity.device_info["model"], f"{api.model}_{api.version}")
+            self.assertEqual(entity.device_info["model"], "NWeather")
             self.assertEqual(entity.device_info["sw_version"], api.version)
-            self.assertEqual(entity.device_info["configuration_url"], api.configuration_url)
+            self.assertEqual(entity.device_info.get("configuration_url"), api.configuration_url)
 
     def test_publication_lines_use_exact_notice_selector_and_kst_nearest_year(self):
         notices = [FakeNode(
@@ -1111,12 +1135,10 @@ class IntegrationContractTest(unittest.TestCase):
                 self.assertEqual(api_module.parse_wind_direction(label), expected)
         self.assertEqual(api_module.parse_wind_text("북서풍 3.25m/s"), (315, 3.25))
 
-        api = api_module.NWeatherAPI(FakeHass(), FakeEntry(), 1)
+        api = api_module.NWeatherAPI(FakeHass(), FakeEntry())
         api.result["WindSpeed"] = "2.5"
-        coordinator = types.SimpleNamespace(last_update_success=True)
-        entity = weather_module.NWeatherMain(
-            ["Naver Weather Custom", "네이버날씨Custom", "", ""], api, coordinator
-        )
+        coordinator = types.SimpleNamespace(last_update_success=True, last_good_at=None)
+        entity = weather_module.NWeatherMain(api, coordinator)
         self.assertEqual(entity.native_wind_speed, 2.5)
         self.assertEqual(entity._attr_native_wind_speed_unit, "m/s")
         self.assertEqual(entity._attr_native_precipitation_unit, "mm")
@@ -1133,7 +1155,7 @@ class IntegrationContractTest(unittest.TestCase):
                 "humidity": 60.0,
             }
         ]
-        hourly = entity._forecast_hour(4)
+        hourly = entity._async_forecast_hourly()
         self.assertEqual(hourly[0]["datetime"], "2026-08-27T10:00:00+00:00")
         self.assertEqual(hourly[0]["native_temperature"], 21.0)
         self.assertEqual(hourly[0]["native_precipitation"], 1.0)
@@ -1155,7 +1177,7 @@ class IntegrationContractTest(unittest.TestCase):
                 "weathertype_pm": "wt9",
             }
         ]
-        daily = entity._forecast(1)
+        daily = entity._async_forecast_daily()
         self.assertEqual(daily[0]["datetime"], "2026-08-27T10:00:00+00:00")
         self.assertEqual(daily[0]["native_temperature"], 22.0)
         self.assertEqual(daily[0]["native_templow"], 12.0)
@@ -1298,7 +1320,7 @@ class LocationForecastContractTest(unittest.TestCase):
         self.assertEqual({key: key.description["suggested_value"] for key in user["data_schema"] if key.description}, unavailable)
 
     def test_unverified_explicit_area_never_opens_http_session(self):
-        api = api_module.NWeatherAPI(FakeHass(), FakeEntry(options={"browser_url": "https://browser.invalid"}), 1)
+        api = api_module.NWeatherAPI(FakeHass(), FakeEntry(options={"browser_url": "https://browser.invalid"}))
         session = Mock(get=AsyncMock(side_effect=ValueError("synthetic transport marker")))
         with patch.object(api_module, "async_get_clientsession", return_value=session) as get_session:
             for area in ("비공개시험표식 123호", " ", "%25EC%2584%259C%25EC%259A%25B8"):
@@ -1314,7 +1336,7 @@ class LocationForecastContractTest(unittest.TestCase):
             )
         entry = FakeEntry()
         entry.data = {"location_entity": "sensor.synthetic_location", "today": True}
-        api = api_module.NWeatherAPI(hass, entry, 1)
+        api = api_module.NWeatherAPI(hass, entry)
         asyncio.run(api.async_prepare_areas())
         return api
 
@@ -1377,7 +1399,7 @@ class LocationForecastContractTest(unittest.TestCase):
             ("서울특별시 중구", {"area": "부산광역시 해운대구"}, "부산광역시 해운대구 날씨"),
         ):
             with self.subTest(area=area, options=options):
-                fixed = api_module.NWeatherAPI(FakeHass(), FakeEntry(area, options=options), 1)
+                fixed = api_module.NWeatherAPI(FakeHass(), FakeEntry(area, options=options))
                 self.assertIsNone(fixed.location_entity)
                 asyncio.run(fixed.async_prepare_areas())
                 self.assertEqual(fixed.area, expected)
@@ -1575,7 +1597,7 @@ class LocationForecastContractTest(unittest.TestCase):
                 self._update_api(api, summary)
                 self.assertEqual(api.result["Humidity"], expected)
                 self.assertEqual(api.result_area, "서울특별시 중구 명동 날씨")
-        fixed = api_module.NWeatherAPI(FakeHass(), FakeEntry("서울특별시 중구"), 1)
+        fixed = api_module.NWeatherAPI(FakeHass(), FakeEntry("서울특별시 중구"))
         fixed.result = {"Humidity": "61"}
         fixed.result_area = "부산광역시 해운대구 날씨"
         self._update_api(fixed)
@@ -1630,10 +1652,8 @@ class LocationForecastContractTest(unittest.TestCase):
     def test_location_ids_device_metadata_do_not_follow_the_phone(self):
         api = self._location_api()
         coordinator = types.SimpleNamespace(last_update_success=True)
-        sensor = sensor_module.NWeatherSensor(const_module.NOW_TEMP, api, coordinator)
-        weather = weather_module.NWeatherMain(
-            ["Naver Weather Custom", "네이버날씨Custom", "", ""], api, coordinator
-        )
+        sensor = sensor_module.NWeatherSensor(DESCRIPTIONS["NowTemp"], api, coordinator)
+        weather = weather_module.NWeatherMain(api, coordinator)
         self.assertEqual(sensor.unique_id, "location_entry:NowTemp")
         self.assertEqual(weather.unique_id, "location_entry:Naver Weather Custom")
         self.assertFalse(hasattr(api, "register_update_state"))
@@ -1643,14 +1663,27 @@ class LocationForecastContractTest(unittest.TestCase):
             })
             self.assertEqual(sensor.unique_id, "location_entry:NowTemp")
             self.assertEqual(sensor.device_info["identifiers"], {(const_module.DOMAIN, "location_entry")})
-            self.assertEqual(sensor.device_info["name"], "Naver Weather Custom 현재 위치")
+            self.assertEqual(sensor.device_info["name"], "현재 위치")
             self.assertNotIn("configuration_url", sensor.device_info)
-        with patch.object(api, "set_data", side_effect=api.entry.data.__setitem__):
-            self.assertEqual(weather.name, "Naver Weather Custom 1")
-            self.assertEqual(weather.name, "현재 위치")
+        self.assertIsNone(weather._attr_name)
+        self.assertTrue(weather._attr_has_entity_name)
+
+    def test_all_sensor_names_are_translated(self):
+        self.assertEqual(len(DESCRIPTIONS), 33)
+        for path in ("strings.json", "translations/en.json", "translations/ko.json"):
+            names = json.loads((INTEGRATION / path).read_text())["entity"]["sensor"]
+            self.assertEqual(set(names), {d.translation_key for d in DESCRIPTIONS.values()})
+            self.assertEqual(len(names), 33)
+            for key, description in DESCRIPTIONS.items():
+                name = names[description.translation_key]["name"]
+                if path == "translations/ko.json":
+                    expected = {"ForecastHourly": "시간별 예보", "ForecastDaily": "일별 예보"}
+                    self.assertEqual(name, expected[key] if key in expected else const_module.WEATHER_INFO[key][1])
+                else:
+                    self.assertTrue(name.isascii() and name.strip())
 
     def test_both_forecast_sensors_are_added_without_extending_weather_info(self):
-        api = api_module.NWeatherAPI(FakeHass(), FakeEntry(), 3)
+        api = api_module.NWeatherAPI(FakeHass(), FakeEntry())
         coordinator = types.SimpleNamespace(last_update_success=True)
         hass = api.hass
         api.entry.runtime_data = integration_module.NWeatherRuntimeData(api, coordinator)
@@ -1659,24 +1692,20 @@ class LocationForecastContractTest(unittest.TestCase):
         entities = add_entities.call_args.args[0]
         self.assertEqual(len(const_module.WEATHER_INFO), 31)
         self.assertEqual(len(entities), 33)
-        self.assertEqual([entity.device[0] for entity in entities[:31]], list(const_module.WEATHER_INFO))
-        for entity, key, name, icon in (
-            (entities[-2], "ForecastHourly", "시간별 예보", "mdi:clock-outline"),
-            (entities[-1], "ForecastDaily", "일별 예보", "mdi:calendar"),
+        self.assertEqual([entity.entity_description.key for entity in entities[:31]], list(const_module.WEATHER_INFO))
+        for entity, key, icon in (
+            (entities[-2], "ForecastHourly", "mdi:clock-outline"),
+            (entities[-1], "ForecastDaily", "mdi:calendar"),
         ):
             with self.subTest(key=key):
-                self.assertIsInstance(entity, sensor_module.NWeatherSensor)
                 self.assertIsInstance(entity, sensor_module.NWeatherForecastSensor)
                 self.assertEqual(entity.unique_id, f"날씨:{key}")
-                with patch.object(api, "set_data", side_effect=api.entry.data.__setitem__):
-                    self.assertEqual(entity.name, f"naver_weather_custom {key} 3")
-                    self.assertEqual(entity.name, name)
-                self.assertEqual(entity.icon, icon)
-                self.assertIsNone(entity.device_class)
-                self.assertIsNone(entity.unit_of_measurement)
+                self.assertEqual(entity.entity_description.icon, icon)
+                self.assertIsNone(entity.entity_description.device_class)
+                self.assertIsNone(entity.entity_description.native_unit_of_measurement)
                 self.assertEqual(entity._unrecorded_attributes, frozenset({"forecast"}))
                 self.assertEqual(entity.extra_state_attributes, {"forecast": []})
-                self.assertIsNone(entity.state)
+                self.assertIsNone(entity.native_value)
 
     def test_forecast_sensors_use_the_registered_weather_converter_and_first_condition(self):
         api = self._location_api({"Locality": "서울특별시 중구"})
@@ -1688,33 +1717,31 @@ class LocationForecastContractTest(unittest.TestCase):
             "weathertype_am": "wt1", "weathertype_pm": "wt9",
         }]
         coordinator = types.SimpleNamespace(last_update_success=True)
-        weather = weather_module.NWeatherMain(
-            ["Naver Weather Custom", "네이버날씨Custom", "", ""], api, coordinator
-        )
+        weather = weather_module.NWeatherMain(api, coordinator)
         api.weather_entity = weather
         for key, native in (
             ("ForecastHourly", weather_module.build_hourly_forecast(api)),
             ("ForecastDaily", weather_module.build_daily_forecast(api, False)),
         ):
-            entity = sensor_module.NWeatherForecastSensor([key, "예보"], api, coordinator)
+            entity = sensor_module.NWeatherForecastSensor(DESCRIPTIONS[key], api, coordinator)
             for converted in ([], [{}], [{"condition": None}], [{"condition": "rainy", "temperature": 71.6}]):
                 with self.subTest(key=key, converted=converted), patch.object(
                     weather, "_convert_forecast", return_value=converted, create=True
                 ) as convert:
                     self.assertIs(entity.extra_state_attributes["forecast"], converted)
                     convert.assert_called_once_with(native)
-                    self.assertEqual(entity.state, converted[0].get("condition") if converted else None)
+                    self.assertEqual(entity.native_value, converted[0].get("condition") if converted else None)
         twice_daily = weather_module.build_daily_forecast(api, True)
         self.assertEqual([row["condition"] for row in twice_daily], ["sunny", "rainy"])
         self.assertEqual([row["is_daytime"] for row in twice_daily], [True, False])
-        self.assertEqual(weather._forecast(2), twice_daily)
-        self.assertEqual(weather._condition_daily("sunny", "rainy"), "rainy")
+        self.assertEqual(weather._async_forecast_twice_daily(), twice_daily)
+        self.assertEqual(weather_module.condition_daily("sunny", "rainy"), "rainy")
 
     def test_weather_registration_updates_listeners_and_clears_only_its_own_converter(self):
         api = self._location_api()
         coordinator = types.SimpleNamespace(async_update_listeners=Mock())
-        weather = weather_module.NWeatherMain(["Weather", "날씨"], api, coordinator)
-        other = weather_module.NWeatherMain(["OtherWeather", "다른 날씨"], api, coordinator)
+        weather = weather_module.NWeatherMain(api, coordinator)
+        other = weather_module.NWeatherMain(api, coordinator)
         asyncio.run(weather.async_added_to_hass())
         self.assertIs(api.weather_entity, weather)
         coordinator.async_update_listeners.assert_called_once_with()

@@ -1,5 +1,4 @@
 """Support for Naver Weather Sensors."""
-import logging
 from datetime import datetime, timezone
 
 from homeassistant.components.weather import (
@@ -12,7 +11,7 @@ from homeassistant.components.weather import (
     ATTR_FORECAST_TIME,
     ATTR_FORECAST_WIND_BEARING,
     Forecast,
-    WeatherEntity,
+    SingleCoordinatorWeatherEntity,
 )
 from homeassistant.components.weather.const import WeatherEntityFeature
 from homeassistant.const import (
@@ -22,21 +21,25 @@ from homeassistant.const import (
 )
 from homeassistant.core import callback
 
-from .api_nweather import KST, filter_daily_forecast_rows
+from .api_nweather import (
+    KST,
+    NWeatherAPI,
+    filter_daily_forecast_rows,
+    parse_wind_direction,
+)
 from .const import (
     ATTR_RETAINED_WEATHER_UPDATED_AT,
     CONDITION,
-    LOCATION,
+    FEEL_TEMP,
     NOW_HUMI,
     NOW_TEMP,
     PUBLIC_TIME_H,
     WIND_DIR,
     WIND_SPEED,
 )
-from .nweather_device import NWeatherDevice
+from .coordinator import NWeatherDataUpdateCoordinator
+from .nweather_device import build_device_info
 from .runtime import NWeatherConfigEntry
-
-_LOGGER = logging.getLogger(__name__)
 
 
 def _forecast_datetime(value) -> str | None:
@@ -176,26 +179,30 @@ async def async_setup_entry(hass, config_entry: NWeatherConfigEntry, async_add_e
     api = runtime.api
     coordinator = runtime.coordinator
 
-    def async_add_entity():
-        """Add sensor from sensor."""
-        entities = []
-        device = ["Naver Weather Custom", "네이버날씨Custom", "", ""]
-        entities.append(NWeatherMain(device, api, coordinator))
-
-        if entities:
-            async_add_entities(entities)
-
-    async_add_entity()
+    async_add_entities([NWeatherMain(api, coordinator)])
 
 
-# Preserve the supported HA MRO mixing cached descriptors and dynamic properties.
-class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportIncompatibleVariableOverride]
+class NWeatherMain(SingleCoordinatorWeatherEntity[NWeatherDataUpdateCoordinator]):
     """Representation of a weather condition."""
+
+    _attr_has_entity_name = True
+    _attr_name = None
+    _attr_attribution = "Weather forecast from Naver"
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_native_precipitation_unit = UnitOfPrecipitationDepth.MILLIMETERS
     _attr_native_wind_speed_unit = UnitOfSpeed.METERS_PER_SECOND
     _attr_supported_features = ( WeatherEntityFeature.FORECAST_DAILY | WeatherEntityFeature.FORECAST_TWICE_DAILY | WeatherEntityFeature.FORECAST_HOURLY )
-    
+
+    def __init__(self, api: NWeatherAPI, coordinator: NWeatherDataUpdateCoordinator):
+        super().__init__(coordinator)
+        self.api = api
+        self._attr_unique_id = f"{api.entity_key}:Naver Weather Custom"
+        self._attr_device_info = build_device_info(api)
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success or self.coordinator.has_recent_data
+
     async def async_added_to_hass(self):
         """Expose HA's forecast conversion to this entry's forecast sensors."""
         await super().async_added_to_hass()
@@ -209,37 +216,28 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
             self.api.weather_entity = None
             self.coordinator.async_update_listeners()
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Write the weather state and send refreshed forecasts to subscribers."""
-        super()._handle_coordinator_update()
-        self.hass.async_create_task(self.async_update_listeners(None))
-
-    # HA declares a cached descriptor; this status follows every coordinator update.
     @property
     def extra_state_attributes(self) -> dict[str, object]:  # pyright: ignore[reportIncompatibleVariableOverride]
-        """Expose the real refresh time only while showing retained weather."""
-        updated_at = self.coordinator.retained_weather_updated_at
-        return {ATTR_RETAINED_WEATHER_UPDATED_AT: updated_at.isoformat()} if updated_at else {}
+        attributes: dict[str, object] = {}
+        if updated_at := self.coordinator.retained_weather_updated_at:
+            attributes[ATTR_RETAINED_WEATHER_UPDATED_AT] = updated_at.isoformat()
+        if isinstance(self.api.weathertype, str) and self.api.weathertype:
+            attributes["weathertype"] = self.api.weathertype
+        return attributes
 
-    # HA declares a cached descriptor; retain this integration's property semantics.
     @property
-    def name(self) -> str:  # pyright: ignore[reportIncompatibleVariableOverride]
-        """Return the name of the device."""
-        if not self.api.get_data(self.unique_id):
-            self.api.set_data(self.unique_id, True)
-            return self.device[0] + " " + str(self.api.count)
-        if self.api.location_entity is not None:
-            return "현재 위치"
-        area = self.api.fixed_area
-        return area if area is not None and area != "날씨" else self.device[1]
+    def native_apparent_temperature(self) -> float | None:  # pyright: ignore[reportIncompatibleVariableOverride]
+        try:
+            return float(self.api.result[FEEL_TEMP[0]])
+        except (KeyError, TypeError, ValueError):
+            return None
 
     # HA declares a cached descriptor; retain this integration's property semantics.
     @property
     def native_temperature(self) -> float | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         """Return the temperature."""
         try:
-            return float(self.api.result.get(NOW_TEMP[0]))
+            return float(self.api.result[NOW_TEMP[0]])
         except (AttributeError, KeyError, TypeError, ValueError):
             return
 
@@ -248,7 +246,7 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
     def humidity(self) -> int | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         """Return the humidity."""
         try:
-            return int(self.api.result.get(NOW_HUMI[0]))
+            return int(self.api.result[NOW_HUMI[0]])
         except (AttributeError, KeyError, TypeError, ValueError):
             return
 
@@ -257,7 +255,7 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
     def native_wind_speed(self) -> float | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         """Return the wind speed."""
         try:
-            return float(self.api.result.get(WIND_SPEED[0]))
+            return float(self.api.result[WIND_SPEED[0]])
         except (AttributeError, KeyError, TypeError, ValueError):
             return
 
@@ -265,7 +263,9 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
     @property
     def wind_bearing(self) -> float | str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         """Return the wind bearing."""
-        return self.api.result.get(WIND_DIR[0])
+        raw = self.api.result.get(WIND_DIR[0])
+        degrees = parse_wind_direction(raw)
+        return raw if degrees is None else degrees
 
     # HA declares a cached descriptor; retain this integration's property semantics.
     @property
@@ -273,39 +273,14 @@ class NWeatherMain(NWeatherDevice, WeatherEntity):  # pyright: ignore[reportInco
         """Return the weather condition."""
         return self.api.result.get(CONDITION[0])
 
-    # HA declares a cached descriptor; retain this integration's property semantics.
-    @property
-    def attribution(self) -> str:  # pyright: ignore[reportIncompatibleVariableOverride]
-        """Return the attribution."""
-        #return f"{self.api.result.get(LOCATION[0])} - Weather forecast from Naver, Powered by miumida, Custom by ninthsword"
-        return f"{self.api.weathertype}, {self.api.result.get(LOCATION[0])} - Weather forecast from Naver, Powered by miumida, Custom by ninthsword"
+    @callback
+    def _async_forecast_daily(self) -> list[Forecast]:
+        return build_daily_forecast(self.api, False)
 
-    async def async_forecast_daily(self) -> list[Forecast] | None:
-        """Return the daily forecast in native units.
-        
-        Only implement this method if `WeatherEntityFeature.FORECAST_DAILY` is set
-        """
-        return self._forecast(WeatherEntityFeature.FORECAST_DAILY)
+    @callback
+    def _async_forecast_twice_daily(self) -> list[Forecast]:
+        return build_daily_forecast(self.api, True)
 
-    async def async_forecast_twice_daily(self) -> list[Forecast] | None:
-        """Return the daily forecast in native units.
-        
-        Only implement this method if `WeatherEntityFeature.FORECAST_DAILY` is set
-        """
-        return self._forecast(WeatherEntityFeature.FORECAST_TWICE_DAILY)
-
-    async def async_forecast_hourly(self) -> list[Forecast] | None:
-        """Return the hourly forecast in native units.
-        
-        Only implement this method if `WeatherEntityFeature.FORECAST_HOURLY` is set
-        """
-        return self._forecast_hour(WeatherEntityFeature.FORECAST_HOURLY)
-        
-    def _forecast(self, feature) -> list[Forecast] | None:
-        return build_daily_forecast(self.api, feature == WeatherEntityFeature.FORECAST_TWICE_DAILY)
-
-    def _forecast_hour(self, feature) -> list[Forecast] | None:
-        return build_hourly_forecast(self.api, getattr(self.coordinator, "last_good_at", None))
-
-    def _condition_daily(self, am, pm):
-        return condition_daily(am, pm)
+    @callback
+    def _async_forecast_hourly(self) -> list[Forecast]:
+        return build_hourly_forecast(self.api, self.coordinator.last_good_at)

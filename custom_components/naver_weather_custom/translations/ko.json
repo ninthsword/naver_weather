@@ -54,5 +54,108 @@
         "error": {
             "invalid_browser_url": "경로, 사용자 정보, 쿼리, 프래그먼트가 없는 HTTP 또는 HTTPS 서비스 주소를 입력하세요."
         }
+    },
+    "entity": {
+        "sensor": {
+            "location_info": {
+                "name": "위치"
+            },
+            "weather_cast": {
+                "name": "현재날씨정보"
+            },
+            "now_temp": {
+                "name": "현재온도"
+            },
+            "today_min_temp": {
+                "name": "최저온도"
+            },
+            "today_max_temp": {
+                "name": "최고온도"
+            },
+            "today_feel_temp": {
+                "name": "체감온도"
+            },
+            "humidity": {
+                "name": "현재습도"
+            },
+            "wind_speed": {
+                "name": "현재풍속"
+            },
+            "wind_bearing": {
+                "name": "현재풍향"
+            },
+            "rainfall": {
+                "name": "시간당강수량"
+            },
+            "today_uv_grade": {
+                "name": "자외선등급"
+            },
+            "ultra_fine_dust": {
+                "name": "초미세먼지"
+            },
+            "fine_dust": {
+                "name": "미세먼지"
+            },
+            "ultra_fine_dust_grade": {
+                "name": "초미세먼지등급"
+            },
+            "fine_dust_grade": {
+                "name": "미세먼지등급"
+            },
+            "ozon_grade": {
+                "name": "오존"
+            },
+            "co_grade": {
+                "name": "일산화탄소"
+            },
+            "so2_grade": {
+                "name": "아황산가스"
+            },
+            "no2_grade": {
+                "name": "이산화질소"
+            },
+            "cai_grade": {
+                "name": "통합대기"
+            },
+            "tomorrow_pm_state": {
+                "name": "내일오후날씨"
+            },
+            "tomorrow_max_temp": {
+                "name": "내일최고온도"
+            },
+            "tomorrow_am_state": {
+                "name": "내일오전날씨"
+            },
+            "tomorrow_min_temp": {
+                "name": "내일최저온도"
+            },
+            "rainy_start": {
+                "name": "비시작시간오늘"
+            },
+            "rainy_start_tmr": {
+                "name": "비시작시간오늘내일"
+            },
+            "rain_percent": {
+                "name": "강수확률"
+            },
+            "now_weather": {
+                "name": "현재날씨"
+            },
+            "public_time_c": {
+                "name": "현재 및 1시간예보 발표시간"
+            },
+            "public_time_h": {
+                "name": "시간별예보 발표시간"
+            },
+            "public_time_w": {
+                "name": "주간예보 발표시간"
+            },
+            "forecast_hourly": {
+                "name": "시간별 예보"
+            },
+            "forecast_daily": {
+                "name": "일별 예보"
+            }
+        }
     }
 }

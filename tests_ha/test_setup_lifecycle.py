@@ -11,12 +11,14 @@ from urllib.parse import quote_plus
 
 import pytest
 from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
+from homeassistant.components.sensor import SensorEntity, SensorStateClass
+from homeassistant.components.weather import SingleCoordinatorWeatherEntity
 from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
     SOURCE_USER,
     ConfigEntryState,
 )
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, EntityCategory
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -45,7 +47,10 @@ from custom_components.naver_weather_custom.const import (
     WEATHER_INFO,
 )
 from custom_components.naver_weather_custom.runtime import get_domain_data
-from custom_components.naver_weather_custom.sensor import NWeatherForecastSensor
+from custom_components.naver_weather_custom.sensor import (
+    NWeatherForecastSensor,
+    NWeatherSensor,
+)
 from custom_components.naver_weather_custom.weather import NWeatherMain
 from tests_ha._ha_compat import MockConfigEntry, async_fire_time_changed
 
@@ -399,6 +404,117 @@ async def test_forecast_sensors_match_services_on_setup_and_clear_on_weather_rem
         await hass.async_block_till_done()
 
 
+@pytest.mark.parametrize("moving", [False, True])
+@pytest.mark.parametrize("user_device_name", [None, "사용자 지정 기기"])
+async def test_upgrade_from_2_5_3_20_preserves_registry(hass, moving, user_device_name):
+    area = "서울특별시 중구 명동"
+    location = "sensor.synthetic_location"
+    hass.states.async_set(location, area, {"Locality": "서울특별시 중구", "Sub Locality": "명동"})
+    title = "현재 위치" if moving else area
+    entry = MockConfigEntry(
+        domain=DOMAIN, title=title, unique_id=f"location:{location}" if moving else area,
+        data={CONF_LOCATION_ENTITY: location} if moving else {CONF_AREA: "서울특별시"},
+        options={CONF_AREA: area},
+    )
+    entry.add_to_hass(hass)
+    prefix = f"location_{entry.entry_id}" if moving else f"{area} 날씨"
+    devices, entities = dr.async_get(hass), er.async_get(hass)
+    device = devices.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, prefix)}, entry_type=None,
+        name=f"Naver Weather Custom {title if moving else prefix}", model="NWeather_2.5.3.20",
+    )
+    if user_device_name:
+        devices.async_update_device(device.id, name_by_user=user_device_name)
+    expected = {}
+    for index, key in enumerate((*WEATHER_INFO, "ForecastHourly", "ForecastDaily", "Naver Weather Custom")):
+        unique_id = f"{prefix}:{key}"
+        domain = "weather" if key == "Naver Weather Custom" else "sensor"
+        row = entities.async_get_or_create(
+            domain, DOMAIN, unique_id, config_entry=entry, device_id=device.id,
+            suggested_object_id=f"custom_legacy_{index}", has_entity_name=False,
+        )
+        if key == "Humidity":
+            entities.async_update_entity(row.entity_id, name="집")
+        expected[unique_id] = row.entity_id
+    data = {**entry.data, **dict.fromkeys(expected, True)}
+    hass.config_entries.async_update_entry(entry, data=data)
+
+    async def update(api, *args):
+        _set_forecast_payload(api)
+
+    with patch.object(NWeatherAPI, "update", update):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.data == data and entry.options[CONF_AREA] == area
+    upgraded, = dr.async_entries_for_config_entry(devices, entry.entry_id)
+    assert upgraded.id == device.id and upgraded.identifiers == {(DOMAIN, prefix)}
+    assert upgraded.entry_type == dr.DeviceEntryType.SERVICE and upgraded.model == "NWeather"
+    assert upgraded.name == title and upgraded.name_by_user == user_device_name
+    rows = er.async_entries_for_config_entry(entities, entry.entry_id)
+    assert len(rows) == 34
+    assert {row.unique_id: row.entity_id for row in rows} == expected
+    assert all(row.has_entity_name and row.device_id == device.id for row in rows)
+    assert all(row.name == ("집" if row.unique_id.endswith(":Humidity") else None) for row in rows)
+    weather = hass.states.get(expected[f"{prefix}:Naver Weather Custom"])
+    assert weather is not None and weather.attributes["friendly_name"] == (user_device_name or title)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("imperial", [False, True])
+async def test_service_entity_metadata_and_native_values(hass, imperial):
+    if imperial:
+        hass.config.units = US_CUSTOMARY_SYSTEM
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_AREA: "대전광역시"}, unique_id="대전광역시")
+    entry.add_to_hass(hass)
+
+    async def update(api):
+        api.weathertype = "wt1"
+        api.result = {
+            "NowTemp": "20", "TodayFeelTemp": "15", "WindSpeed": "2", "WindBearing": "북서",
+            "Rainfall": "25.4mm", "Condition": "sunny",
+            **dict.fromkeys(("publicTimeC", "publicTimeH", "publicTimeW"), HOURLY_SOURCE_TIME),
+        }
+
+    with patch.object(NWeatherAPI, "update", update):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert issubclass(NWeatherSensor, SensorEntity) and issubclass(NWeatherForecastSensor, SensorEntity)
+    assert issubclass(NWeatherMain, SingleCoordinatorWeatherEntity)
+    weather = entry.runtime_data.api.weather_entity
+    assert weather.has_entity_name and weather.name is None
+    assert weather.native_apparent_temperature == 15
+    attrs = hass.states.get(weather.entity_id).attributes
+    assert attrs["apparent_temperature"] == (59 if imperial else 15)
+    assert attrs["wind_bearing"] == 315 and attrs["weathertype"] == "wt1"
+    assert attrs["attribution"] == "Weather forecast from Naver"
+    weather.api.result["WindBearing"] = "미상"
+    assert weather.wind_bearing == "미상"
+    rows = {
+        row.unique_id.split(":")[-1]: row
+        for row in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if row.entity_id.startswith("sensor.")
+    }
+    states = {key: hass.states.get(row.entity_id) for key, row in rows.items()}
+    measurements = {
+        "NowTemp", "TodayFeelTemp", "Humidity", "WindSpeed", "Rainfall", "UltraFineDust", "FineDust",
+    }
+    assert len(states) == 33
+    for key, state in states.items():
+        assert state.attributes.get("state_class") == (SensorStateClass.MEASUREMENT if key in measurements else None)
+    for key in ("publicTimeC", "publicTimeH", "publicTimeW"):
+        assert rows[key].entity_category == EntityCategory.DIAGNOSTIC
+        assert states[key].attributes["device_class"] == "timestamp"
+        assert states[key].state == "2029-12-31T23:50:00+00:00"
+    wind, rain = states["WindSpeed"], states["Rainfall"]
+    assert wind.attributes["device_class"] == "wind_speed"
+    assert wind.attributes["unit_of_measurement"] == "m/s" and float(wind.state) == 2
+    assert rain.attributes["device_class"] == "precipitation_intensity"
+    assert rain.attributes["unit_of_measurement"] == ("in/h" if imperial else "mm/h")
+    assert float(rain.state) == (1 if imperial else 25.4)
+    assert float(states["NowTemp"].state) == (68 if imperial else 20)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 @pytest.mark.asyncio
 async def test_location_queries_change_on_refresh_while_all_entry_ids_stay_stable(hass):
     location_entity = "sensor.synthetic_location"
@@ -428,15 +544,16 @@ async def test_location_queries_change_on_refresh_while_all_entry_ids_stay_stabl
         devices = dr.async_get(hass)
         moving_device = devices.async_get_device_by_identifier((DOMAIN, f"location_{moving.entry_id}"), moving.entry_id)
         fixed_device = devices.async_get_device_by_identifier((DOMAIN, "대전광역시 날씨"), fixed.entry_id)
-        assert moving_device is not None and moving_device.name == "Naver Weather Custom 현재 위치"
+        assert moving_device is not None and moving_device.name == "현재 위치"
         assert moving_device.configuration_url is None
-        assert fixed_device is not None and fixed_device.name == "Naver Weather Custom 대전광역시 날씨"
+        assert fixed_device is not None and fixed_device.name == "대전광역시"
         assert fixed_device.configuration_url == _search_url("대전광역시 날씨")
         weather_id = moving_ids[f"location_{moving.entry_id}:Naver Weather Custom"]
         assert hass.states.get(weather_id) is not None
         moving_weather = moving.runtime_data.api.weather_entity
         assert moving_weather is not None and moving_weather.entity_id == weather_id
-        assert moving_weather.name == "현재 위치"
+        assert moving_weather.name is None
+        assert hass.states.get(weather_id).attributes["friendly_name"] == "현재 위치"
 
         hass.states.async_set(location_entity, "synthetic", {"Locality": "부산광역시 해운대구", "Sub Locality": "중1동"})
         coordinator = moving.runtime_data.coordinator
@@ -451,9 +568,10 @@ async def test_location_queries_change_on_refresh_while_all_entry_ids_stay_stabl
         await hass.async_block_till_done()
 
 
+@pytest.mark.parametrize("brand_prefix", ["Naver Weather Custom ", ""])
 @pytest.mark.parametrize("public_area", ["서울특별시 중구 명동", None])
 async def test_failed_first_refresh_sanitizes_legacy_device_link_and_ha_logs(
-    hass, caplog, monkeypatch, public_area,
+    hass, caplog, monkeypatch, public_area, brand_prefix,
 ):
     marker = "비공개시험표식"
     raw = f"{public_area} 734호 {marker}" if public_area else f"{marker} 734호"
@@ -464,7 +582,7 @@ async def test_failed_first_refresh_sanitizes_legacy_device_link_and_ha_logs(
     device_registry = dr.async_get(hass)
     device = device_registry.async_get_or_create(
         config_entry_id=entry_id, identifiers={(DOMAIN, identifier)},
-        name=f"Naver Weather Custom {identifier}",
+        name=f"{brand_prefix}{identifier}",
         configuration_url=_search_url(f"{raw} 날씨"),
     )
     device_registry.async_update_device(device.id, name_by_user="사용자 지정 기기")
@@ -501,8 +619,7 @@ async def test_failed_first_refresh_sanitizes_legacy_device_link_and_ha_logs(
     cleaned = device_registry.async_get(device.id)
     assert isinstance(cleaned, dr.DeviceEntry) and cleaned.identifiers == {(DOMAIN, identifier)}
     assert cleaned.configuration_url == (_search_url(f"{public_area} 날씨") if public_area else None)
-    expected_name = f"{public_area} 날씨" if public_area else "날씨"
-    assert cleaned.name == f"Naver Weather Custom {expected_name}"
+    assert cleaned.name == (public_area or "네이버 날씨")
     assert cleaned.name_by_user == "사용자 지정 기기"
     if public_area is None:
         get_session.assert_not_called()
@@ -520,7 +637,7 @@ async def test_failed_first_refresh_sanitizes_legacy_device_link_and_ha_logs(
     assert "unrelated synthetic registry debug" in caplog.text
     assert any(
         event["action"] == "update" and event["device_id"] == device.id
-        and event["changes"].get("name") == f"Naver Weather Custom {identifier}"
+        and event["changes"].get("name") == f"{brand_prefix}{identifier}"
         for event in events
     )
 
@@ -627,7 +744,7 @@ async def test_temporary_catalog_failure_retries_with_the_same_api_and_keeps_use
         get_session.assert_not_called()
         device_entry = device_registry.async_get(device.id)
         assert isinstance(device_entry, dr.DeviceEntry) and device_entry.configuration_url is None
-        assert device_entry.name == "Naver Weather Custom 날씨"
+        assert device_entry.name == "네이버 날씨"
         if rename:
             hass.config_entries.async_update_entry(entry, title="사용자 지정 항목")
 
@@ -641,7 +758,7 @@ async def test_temporary_catalog_failure_retries_with_the_same_api_and_keeps_use
         assert entity_registry.async_get_entity_id("weather", DOMAIN, entity_unique_id) == entity.entity_id
         device_entry = device_registry.async_get(device.id)
         assert isinstance(device_entry, dr.DeviceEntry) and device_entry.identifiers == {(DOMAIN, identifier)}
-        assert device_entry.name == f"Naver Weather Custom {canonical} 날씨"
+        assert device_entry.name == canonical
         assert device_entry.name_by_user == "사용자 지정 기기"
         assert device_entry.configuration_url == _search_url(f"{canonical} 날씨")
         assert [call.args[0] for call in get.await_args_list] == [
@@ -1229,7 +1346,7 @@ async def test_in_flight_area_selection_cannot_restore_removed_entry(hass, monke
     hass.states.async_set(sensor, "synthetic", {"Locality": "서울특별시", "Sub Locality": "응암동"})
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: sensor})
     entry.add_to_hass(hass)
-    api = NWeatherAPI(hass, entry, 1)
+    api = NWeatherAPI(hass, entry)
     assert await api.async_select_area() is not None
     assert entry.entry_id in get_domain_data(hass).remembered_areas
     prepare = api.async_prepare_areas
@@ -1708,7 +1825,7 @@ async def test_in_flight_refresh_after_shutdown_cannot_save(hass, hass_storage):
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: "sensor.old"})
     entry.add_to_hass(hass)
     hass.states.async_set("sensor.old", "synthetic", {"Locality": "서울특별시 중구"})
-    api = NWeatherAPI(hass, entry, 1)
+    api = NWeatherAPI(hass, entry)
     coordinator = coordinator_module.NWeatherDataUpdateCoordinator(hass, api, entry)
     started, release = Event(), Event()
 
