@@ -16,7 +16,7 @@ BRAND = "Naver Weather Custom"
 MODEL = "NWeather"
 PLATFORMS: list[Platform] = [Platform.WEATHER, Platform.SENSOR]
 
-SW_VERSION = "2.5.3.20"
+SW_VERSION = "2.5.3.21"
 BSE_URL = "https://search.naver.com/search.naver?query={}"
 
 # area
