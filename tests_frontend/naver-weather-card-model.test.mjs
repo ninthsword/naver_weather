@@ -325,3 +325,18 @@ test("the card height is held only while a section loads at the recorded width",
   assert.equal(model.holdHeight(["waiting"], record, 1440), null);
   assert.equal(model.holdHeight(["loading", "waiting"], record, 389.5), null);
 });
+
+test("weather icons prefer the dedicated code and accept legacy attribution", () => {
+  assert.equal(model.weatherCode({ weathertype: "wt9", attribution: "wt1, Naver" }), "wt9");
+  assert.equal(model.weatherCode({ attribution: "wt12, Naver" }), "wt12");
+  for (const attribution of ["Weather forecast from Naver", "wt1", "bad, Naver", undefined]) {
+    assert.equal(model.weatherCode({ attribution }), null);
+  }
+});
+
+test("service names and user labels appear only once", () => {
+  const area = "서울특별시 중구 명동";
+  assert.equal(model.locationLabel(area, area, area), area);
+  assert.equal(model.locationLabel("현재 위치", "현재 위치", area), `현재 위치 · ${area}`);
+  assert.equal(model.locationLabel("집", area, area), `집 · ${area}`);
+});

@@ -1,6 +1,6 @@
 원작: [miumi](https://github.com/miumida/naver_weather)
 
-v2.5.3.20
+v2.5.3.21
 
 # 네이버 날씨 for HA
 
@@ -110,8 +110,10 @@ Home Assistant를 다시 시작했을 때도 최근에 저장한 데이터를 �
 표시하는 타임스탬프 `T`를 그대로 유지합니다. 해당 행의 날씨상태와 강수량 값은 직전
 구간 `(T-1h,T]`을 나타내며, 기온·풍속·습도는 정확히 `T` 시점 행에 맞춰집니다.
 선택적 배열이 짧거나 없더라도 그 자체로 유효한 다른 행을 버리지 않습니다. 풍속은
-원본 단위인 m/s로 유지되며, 현재/시간별/주간 발표시간은 ISO-8601 KST 값
-(`publicTimeC`, `publicTimeH`, `publicTimeW`)으로 노출됩니다. 예보 데이터는 Home
+원본 단위인 m/s로 유지됩니다. 현재 및 1시간 예보·시간별 예보·주간 예보 발표시간
+(`publicTimeC`, `publicTimeH`, `publicTimeW`)은 `timestamp` 진단 센서입니다.
+네이버의 한국 표준시(KST) 발표 시각을 읽어 상태에는 UTC ISO-8601 형식으로 저장하며,
+Home Assistant 화면에는 사용자의 현지 시각으로 표시합니다. 예보 데이터는 Home
 Assistant의 기본 기온·풍속·강수량 필드를 사용하며, HA 예보 경계(boundary)에서는
 UTC RFC-3339 형식의 날짜/시간 문자열로 출력됩니다.
 
@@ -217,9 +219,19 @@ python3.13 -B devtools/build_admin_boundaries.py sgis-20250630.zip custom_compon
 이 센서들은 추가 요청을 보내지 않고, `forecast` 속성은 기록기에 저장하지 않습니다.
 날씨 엔티티가 비활성화되거나 제거되면 예보 목록은 빈 목록이 됩니다.
 
+기존 설치의 엔티티 ID와 사용자 지정 이름은 유지됩니다. 새 설치에서는 지역명 또는
+‘현재 위치’가 서비스 기기 이름이 됩니다. 템플릿에서 다음 변경 사항을 확인하세요.
+
+- `weather`의 `wind_bearing`은 풍향을 각도(0~360°)로 표시하며, 해석할 수 없는 값은
+  원문을 유지합니다. 풍향 센서는 계속 한글을 사용합니다. 체감온도는 `apparent_temperature`로도 제공됩니다.
+- 출처(`attribution`)는 `Weather forecast from Naver`입니다. 아이콘 코드는 `weathertype` 속성에서 읽으세요.
+- 내일 최저·최고 기온(`tomorrowMTemp`, `tomorrowATemp`)이 없으면 상태가 `-`에서 `unknown`으로 바뀝니다.
+- 현재온도, 체감온도, 현재습도, 현재풍속, 시간당강수량, 초미세먼지, 미세먼지 센서에만
+  `state_class: measurement`를 적용해 장기 통계를 지원합니다.
+
 첫 예보는 다음과 같이 읽을 수 있습니다. 아래의 `sensor.<시간별 예보 센서>`와
 `sensor.<일별 예보 센서>`는 자리 표시자이므로 실제 엔티티 ID로 바꿔야 합니다. 실제
-엔티티 ID는 Home Assistant가 생성하며(예: `sensor.naver_weather_custom_<지역>_siganbyeol_yebo`),
+엔티티 ID는 Home Assistant가 생성하며(예: `sensor.<지역>_siganbyeol_yebo`),
 개발자 도구 또는 엔티티 목록에서 이름 '시간별 예보'와 '일별 예보'로 찾을 수 있습니다.
 예보가 비어 있을 때는 `[0]`을 읽기 전에 목록을 확인해야 합니다.
 
@@ -378,9 +390,9 @@ Home Assistant의 **설정 → 기기 및 서비스**에서 네이버 날씨 항
 |오늘내일비시작시간 | |
 |현재날씨       | |
 |현재날씨정보    | |
-|현재 및 1시간예보 발표시간 | ISO-8601 KST |
-|시간별예보 발표시간 | ISO-8601 KST |
-|주간예보 발표시간 | ISO-8601 KST |
+|현재 및 1시간예보 발표시간 | timestamp 진단 센서 (상태는 UTC ISO-8601, 화면에는 현지 시각 표시) |
+|시간별예보 발표시간 | timestamp 진단 센서 (상태는 UTC ISO-8601, 화면에는 현지 시각 표시) |
+|주간예보 발표시간 | timestamp 진단 센서 (상태는 UTC ISO-8601, 화면에는 현지 시각 표시) |
 |내일오전날씨     | |
 |내일오후날씨     | |
 

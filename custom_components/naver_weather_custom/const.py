@@ -1,11 +1,10 @@
 """Const for Naver Weather."""
 from enum import StrEnum
 
-import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import (
     PERCENTAGE,
+    Platform,
     UnitOfDensity,
     UnitOfSpeed,
     UnitOfTemperature,
@@ -15,14 +14,9 @@ from homeassistant.const import (
 DOMAIN = "naver_weather_custom"
 BRAND = "Naver Weather Custom"
 MODEL = "NWeather"
-PLATFORMS = ["weather", "sensor"]
+PLATFORMS: list[Platform] = [Platform.WEATHER, Platform.SENSOR]
 
-DEVICE_STATE = "state"
-DEVICE_UPDATE = "update"
-DEVICE_REG = "register"
-DEVICE_UNREG = "unregister"
-
-SW_VERSION = "2.5.3.20"
+SW_VERSION = "2.5.3.21"
 BSE_URL = "https://search.naver.com/search.naver?query={}"
 
 # area
@@ -42,20 +36,6 @@ class LocationMethod(StrEnum):
     COORDINATE_BOUNDARY = "coordinate_boundary"
     SENSOR_ADDRESS = "sensor_address"
     REMEMBERED_ADDRESS = "remembered_address"
-
-
-OPT_SCAN_INT = "scan_interval"
-DEFAULT_SCAN_INT = 15
-
-
-def int_between(min_int, max_int):
-    """Return an integer between 'min_int' and 'max_int'."""
-    return vol.All(vol.Coerce(int), vol.Range(min=min_int, max=max_int))
-
-
-NW_OPTIONS = [
-    (CONF_AREA, DEFAULT_AREA, cv.string),
-]
 
 
 CONDITIONS = {
@@ -104,50 +84,50 @@ CONDITIONS = {
 }
 
 # naver provide infomation
-LOCATION    = ["LocationInfo", "위치", "", "mdi:map-marker-radius", ""]
+LOCATION    = ["LocationInfo", "위치", "", "mdi:map-marker-radius", "", "location_info"]
 CONDITION   = ["Condition",    "날씨", "", "", ""]
-NOW_CAST    = ["WeatherCast",  "현재날씨정보", "", "mdi:weather-cloudy", ""]
-NOW_WEATHER = ["NowWeather",   "현재날씨",     "", "mdi:weather-cloudy", ""]
+NOW_CAST    = ["WeatherCast",  "현재날씨정보", "", "mdi:weather-cloudy", "", "weather_cast"]
+NOW_WEATHER = ["NowWeather",   "현재날씨",     "", "mdi:weather-cloudy", "", "now_weather"]
 
-NOW_TEMP = ["NowTemp", "현재온도", UnitOfTemperature.CELSIUS, "mdi:thermometer", SensorDeviceClass.TEMPERATURE]
-MIN_TEMP = ["TodayMinTemp", "최저온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-down", SensorDeviceClass.TEMPERATURE]
-MAX_TEMP = ["TodayMaxTemp", "최고온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-up", SensorDeviceClass.TEMPERATURE]
-FEEL_TEMP = ["TodayFeelTemp", "체감온도", UnitOfTemperature.CELSIUS, "mdi:thermometer", SensorDeviceClass.TEMPERATURE]
+NOW_TEMP = ["NowTemp", "현재온도", UnitOfTemperature.CELSIUS, "mdi:thermometer", SensorDeviceClass.TEMPERATURE, "now_temp"]
+MIN_TEMP = ["TodayMinTemp", "최저온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-down", SensorDeviceClass.TEMPERATURE, "today_min_temp"]
+MAX_TEMP = ["TodayMaxTemp", "최고온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-up", SensorDeviceClass.TEMPERATURE, "today_max_temp"]
+FEEL_TEMP = ["TodayFeelTemp", "체감온도", UnitOfTemperature.CELSIUS, "mdi:thermometer", SensorDeviceClass.TEMPERATURE, "today_feel_temp"]
 
-NOW_HUMI = ["Humidity", "현재습도", PERCENTAGE, "mdi:water-percent", SensorDeviceClass.HUMIDITY]
+NOW_HUMI = ["Humidity", "현재습도", PERCENTAGE, "mdi:water-percent", SensorDeviceClass.HUMIDITY, "humidity"]
 
-WIND_SPEED = ["WindSpeed",   "현재풍속", UnitOfSpeed.METERS_PER_SECOND, "mdi:weather-windy", ""]
-WIND_DIR   = ["WindBearing", "현재풍향", "", "mdi:windsock", ""]
+WIND_SPEED = ["WindSpeed",   "현재풍속", UnitOfSpeed.METERS_PER_SECOND, "mdi:weather-windy", SensorDeviceClass.WIND_SPEED, "wind_speed"]
+WIND_DIR   = ["WindBearing", "현재풍향", "", "mdi:windsock", "", "wind_bearing"]
 
-RAINFALL = ["Rainfall", "시간당강수량", UnitOfVolumetricFlux.MILLIMETERS_PER_HOUR, "mdi:weather-pouring", ""]
+RAINFALL = ["Rainfall", "시간당강수량", UnitOfVolumetricFlux.MILLIMETERS_PER_HOUR, "mdi:weather-pouring", SensorDeviceClass.PRECIPITATION_INTENSITY, "rainfall"]
 
 UV = ["TodayUV", "자외선지수", "", "mdi:weather-sunny-alert", ""]
-UV_GRADE = ["TodayUVGrade", "자외선등급", "", "mdi:weather-sunny-alert", ""]
+UV_GRADE = ["TodayUVGrade", "자외선등급", "", "mdi:weather-sunny-alert", "", "today_uv_grade"]
 
-UDUST = ["UltraFineDust", "초미세먼지", UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, "mdi:blur-linear",SensorDeviceClass.PM25]
-NDUST = ["FineDust", "미세먼지", UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, "mdi:blur", SensorDeviceClass.PM10]
-UDUST_GRADE = ["UltraFineDustGrade", "초미세먼지등급", "", "mdi:blur-linear", ""]
-NDUST_GRADE = ["FineDustGrade", "미세먼지등급", "", "mdi:blur", ""]
+UDUST = ["UltraFineDust", "초미세먼지", UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, "mdi:blur-linear",SensorDeviceClass.PM25, "ultra_fine_dust"]
+NDUST = ["FineDust", "미세먼지", UnitOfDensity.MICROGRAMS_PER_CUBIC_METER, "mdi:blur", SensorDeviceClass.PM10, "fine_dust"]
+UDUST_GRADE = ["UltraFineDustGrade", "초미세먼지등급", "", "mdi:blur-linear", "", "ultra_fine_dust_grade"]
+NDUST_GRADE = ["FineDustGrade", "미세먼지등급", "", "mdi:blur", "", "fine_dust_grade"]
 
-OZON_GRADE = ["OzonGrade", "오존", "", "mdi:alpha-o-circle", ""]
-CO_GRADE  = ["coGrade", "일산화탄소", "", "mdi:molecule-co", ""]
-SO2_GRADE = ["so2Grade", "아황산가스", "", "mdi:alpha-s-circle", ""]
-NO2_GRADE = ["no2Grade", "이산화질소", "", "mdi:alpha-n-circle", ""]
-CAI_GRADE = ["caiGrade", "통합대기", "", "mdi:alpha-c-circle", ""]
+OZON_GRADE = ["OzonGrade", "오존", "", "mdi:alpha-o-circle", "", "ozon_grade"]
+CO_GRADE  = ["coGrade", "일산화탄소", "", "mdi:molecule-co", "", "co_grade"]
+SO2_GRADE = ["so2Grade", "아황산가스", "", "mdi:alpha-s-circle", "", "so2_grade"]
+NO2_GRADE = ["no2Grade", "이산화질소", "", "mdi:alpha-n-circle", "", "no2_grade"]
+CAI_GRADE = ["caiGrade", "통합대기", "", "mdi:alpha-c-circle", "", "cai_grade"]
 
-TOMORROW_AM = ["tomorrowMState", "내일오전날씨", "", "mdi:weather-cloudy", ""]
-TOMORROW_PM = ["tomorrowAState", "내일오후날씨", "", "mdi:weather-cloudy", ""]
-TOMORROW_MAX = ["tomorrowATemp", "내일최고온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-up", SensorDeviceClass.TEMPERATURE]
-TOMORROW_MIN = ["tomorrowMTemp", "내일최저온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-down", SensorDeviceClass.TEMPERATURE]
+TOMORROW_AM = ["tomorrowMState", "내일오전날씨", "", "mdi:weather-cloudy", "", "tomorrow_am_state"]
+TOMORROW_PM = ["tomorrowAState", "내일오후날씨", "", "mdi:weather-cloudy", "", "tomorrow_pm_state"]
+TOMORROW_MAX = ["tomorrowATemp", "내일최고온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-up", SensorDeviceClass.TEMPERATURE, "tomorrow_max_temp"]
+TOMORROW_MIN = ["tomorrowMTemp", "내일최저온도", UnitOfTemperature.CELSIUS, "mdi:thermometer-chevron-down", SensorDeviceClass.TEMPERATURE, "tomorrow_min_temp"]
 
-RAINY_START     = ["rainyStart",    "비시작시간오늘", "", "mdi:weather-rainy", ""]
-RAINY_START_TMR = ["rainyStartTmr", "비시작시간오늘내일", "", "mdi:weather-rainy", ""]
+RAINY_START     = ["rainyStart",    "비시작시간오늘", "", "mdi:weather-rainy", "", "rainy_start"]
+RAINY_START_TMR = ["rainyStartTmr", "비시작시간오늘내일", "", "mdi:weather-rainy", "", "rainy_start_tmr"]
 
-RAIN_PERCENT = ["rainPercent", "강수확률", "%", "mdi:weather-rainy", ""]
+RAIN_PERCENT = ["rainPercent", "강수확률", PERCENTAGE, "mdi:weather-rainy", "", "rain_percent"]
 
-PUBLIC_TIME_C = ["publicTimeC", "현재 및 1시간예보 발표시간", "", "mdi:time", ""]
-PUBLIC_TIME_H = ["publicTimeH", "시간별예보 발표시간", "", "mdi:time", ""]
-PUBLIC_TIME_W = ["publicTimeW", "주간예보 발표시간", "", "mdi:time", ""]
+PUBLIC_TIME_C = ["publicTimeC", "현재 및 1시간예보 발표시간", "", "mdi:clock-outline", SensorDeviceClass.TIMESTAMP, "public_time_c"]
+PUBLIC_TIME_H = ["publicTimeH", "시간별예보 발표시간", "", "mdi:clock-outline", SensorDeviceClass.TIMESTAMP, "public_time_h"]
+PUBLIC_TIME_W = ["publicTimeW", "주간예보 발표시간", "", "mdi:clock-outline", SensorDeviceClass.TIMESTAMP, "public_time_w"]
 
 WEATHER_INFO = {
     LOCATION[0]: LOCATION,

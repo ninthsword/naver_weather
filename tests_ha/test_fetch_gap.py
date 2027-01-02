@@ -55,7 +55,7 @@ def _entry(hass, area):
 
 def _coordinator(hass, area):
     entry = _entry(hass, area)
-    return NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+    return NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry), entry)
 
 
 @pytest.fixture
@@ -144,7 +144,7 @@ async def test_coordinate_retries_share_fetch_gap_and_schedule_from_successful_a
     assert [call.args[0] for call in session.get.await_args_list] == expected_queries
     assert clock.waits == ([30, 30, 30] if use_address else [30, 30])
     assert starts[:3] == [100.5, 134.5, 168.5]
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     assert coordinator.last_location_method == ("sensor_address" if use_address else "coordinate_boundary")
     assert coordinator.coordinate_area == coordinate_area
     [deadline] = refresh_deadlines
@@ -286,8 +286,7 @@ async def test_queued_refresh_does_not_fetch_after_entry_unload(hass, clock, mon
     assert await hass.config_entries.async_setup(first.entry_id)
     await hass.async_block_till_done()
     assert first.state is second.state is ConfigEntryState.LOADED
-    coordinators = hass.data[DOMAIN]["coordinators"]
-    running, waiting = coordinators[first.entry_id], coordinators[second.entry_id]
+    running, waiting = first.runtime_data.coordinator, second.runtime_data.coordinator
     previous = waiting.data
     block = True
     clock.now += FETCH_GAP
@@ -313,7 +312,7 @@ async def test_queued_refresh_does_not_fetch_after_entry_unload(hass, clock, mon
 async def test_older_failure_preserves_state_while_newer_refresh_is_pending(hass, clock, monkeypatch):
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: "sensor.synthetic_location"})
     entry.add_to_hass(hass)
-    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry), entry)
     method = coordinator_module.LocationMethod.COORDINATE_BOUNDARY
     select = AsyncMock(side_effect=[("명동 날씨", method, None), ("소공동 날씨", method, None), ("명동 날씨", method, None)])
     monkeypatch.setattr(coordinator.api, "async_select_area", select)
@@ -360,7 +359,7 @@ async def test_older_refresh_keeps_a_newer_committed_payload_fresh(hass, clock, 
     hass.states.async_set(location_sensor, "synthetic", {"Location": [0.5, 0.5]})
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
     entry.add_to_hass(hass)
-    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry), entry)
     current = {"area": first_area}
     monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: current["area"])
     temperatures = iter(["20.0", None, "22.5", "18.0"])
@@ -421,7 +420,7 @@ async def test_older_refresh_waiting_for_location_keeps_newer_payload_fresh(hass
     hass.states.async_set(location_sensor, "synthetic", {"Location": [0.5, 0.5]})
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: location_sensor})
     entry.add_to_hass(hass)
-    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry, 1), entry)
+    coordinator = NWeatherDataUpdateCoordinator(hass, NWeatherAPI(hass, entry), entry)
     monkeypatch.setattr(api_module, "resolve_admin_area", lambda *_point: "서울특별시 중구 소공동")
     temperatures = iter(["20.0", "21.5"])
 

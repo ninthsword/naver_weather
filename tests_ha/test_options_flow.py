@@ -2,6 +2,7 @@
 
 import unittest
 from types import MappingProxyType
+from unittest.mock import Mock
 
 from homeassistant.config_entries import ConfigEntry, OptionsFlow
 from homeassistant.data_entry_flow import FlowResultType
@@ -35,10 +36,20 @@ def entry(data: dict[str, str | bool], options: dict[str, str | bool]) -> Config
     )
 
 
+def options_flow(config_entry: ConfigEntry) -> OptionsFlowHandler:
+    """Supply the same entry lookup as the HA flow manager."""
+    flow = OptionsFlowHandler()
+    flow.hass = Mock()
+    flow.handler = config_entry.entry_id
+    flow.hass.config_entries.async_get_known_entry = Mock(return_value=config_entry)
+    return flow
+
+
 class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
     """Exercise the getter-only HA base separately from lightweight module shims."""
 
     async def test_constructor_and_options_data_default_precedence(self) -> None:
+        self.assertIs(OptionsFlowHandler.automatic_reload, True)
         descriptor = OptionsFlow.__dict__["config_entry"]
         self.assertIsInstance(descriptor, property)
         self.assertIsNone(descriptor.fset)
@@ -51,7 +62,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         ]
         for data, options, expected in cases:
             with self.subTest(data=data, options=options):
-                flow = OptionsFlowHandler(entry(data, options))
+                flow = options_flow(entry(data, options))
                 result = await flow.async_step_init()
                 self.assertEqual(result.get("type"), FlowResultType.FORM)
                 schema = result.get("data_schema")
@@ -62,7 +73,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_submitted_today_is_preserved_without_mutating_entry(self) -> None:
         config_entry = entry({CONF_AREA: "Synthetic", CONF_TODAY: True}, {})
-        flow = OptionsFlowHandler(config_entry)
+        flow = options_flow(config_entry)
         result = await flow.async_step_init({CONF_TODAY: False})
         self.assertEqual(result.get("type"), FlowResultType.CREATE_ENTRY)
         self.assertEqual(result.get("data"), {CONF_TODAY: False})
@@ -71,7 +82,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_browser_address_is_suggested_without_becoming_a_default(self) -> None:
         address = "http://browser.invalid:8765"
-        flow = OptionsFlowHandler(entry({CONF_AREA: "Synthetic"}, {CONF_BROWSER_URL: address}))
+        flow = options_flow(entry({CONF_AREA: "Synthetic"}, {CONF_BROWSER_URL: address}))
         result = await flow.async_step_init()
         schema = result.get("data_schema")
         assert schema is not None
@@ -84,7 +95,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         for address in ("", " \t\n "):
             with self.subTest(address=address):
                 config_entry = entry({CONF_AREA: "Synthetic"}, {CONF_BROWSER_URL: "http://browser.invalid:8765"})
-                flow = OptionsFlowHandler(config_entry)
+                flow = options_flow(config_entry)
                 result = await flow.async_step_init({CONF_TODAY: False, CONF_BROWSER_URL: address})
                 self.assertEqual(result.get("type"), FlowResultType.CREATE_ENTRY)
                 self.assertEqual(result.get("data"), {CONF_TODAY: False})
@@ -104,7 +115,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         ]
         for submitted, expected in cases:
             with self.subTest(submitted=submitted):
-                result = await OptionsFlowHandler(config_entry).async_step_init(dict(submitted))
+                result = await options_flow(config_entry).async_step_init(dict(submitted))
                 self.assertEqual(result.get("type"), FlowResultType.CREATE_ENTRY)
                 self.assertEqual(result.get("data"), expected)
         self.assertEqual(
@@ -121,7 +132,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             ("http://[::1]:8765/", "http://[::1]:8765"),
         ):
             with self.subTest(address=address):
-                flow = OptionsFlowHandler(entry({CONF_AREA: "Synthetic"}, {}))
+                flow = options_flow(entry({CONF_AREA: "Synthetic"}, {}))
                 result = await flow.async_step_init({CONF_TODAY: True, CONF_BROWSER_URL: address})
                 self.assertEqual(result.get("type"), FlowResultType.CREATE_ENTRY)
                 self.assertEqual(result.get("data"), {CONF_TODAY: True, CONF_BROWSER_URL: expected})
@@ -137,11 +148,17 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(address=address):
                 config_entry = entry({CONF_AREA: "Synthetic"}, {})
-                result = await OptionsFlowHandler(config_entry).async_step_init(
+                result = await options_flow(config_entry).async_step_init(
                     {CONF_TODAY: False, CONF_BROWSER_URL: address}
                 )
                 self.assertEqual(result.get("type"), FlowResultType.FORM)
                 self.assertEqual(result.get("errors"), {CONF_BROWSER_URL: "invalid_browser_url"})
+                schema = result.get("data_schema")
+                assert schema is not None
+                self.assertEqual(
+                    {key.schema: key.description["suggested_value"] for key in schema.schema},
+                    {CONF_TODAY: False, CONF_BROWSER_URL: address},
+                )
                 self.assertNotIn("data", result)
                 self.assertEqual(dict(config_entry.options), {})
 

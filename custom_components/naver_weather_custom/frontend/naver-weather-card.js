@@ -825,7 +825,7 @@ class NaverWeatherCard extends HTMLElement {
     const { entities } = this.#entry;
     const sensor = (key) => state === "ready" ? this.#hass.states[entities[key]]?.state : undefined;
     const raw = model.stateWithUnit;
-    const code = state === "ready" ? model.stateText(weather.attributes.attribution).split(",")[0] : null;
+    const code = state === "ready" ? model.weatherCode(weather.attributes) : null;
     const picture = model.picture(this.#config.icon_path, code, weather.state);
 
     const top = element("div", "current-grid");
@@ -842,13 +842,16 @@ class NaverWeatherCard extends HTMLElement {
       this.#tap("weather", "condition", model.stateText(sensor("NowWeather"))),
       this.#tap("cast", "cast", model.weathercastSentence(sensor("WeatherCast"))),
     );
-    this.#chip(details, "rainfall", `1시간 강수량 - ${raw(sensor("Rainfall"), " mm")}`, "mdi:weather-pouring", "blue");
+    const states = this.#hass.states;
+    const rainUnit = states[entities.Rainfall]?.attributes.unit_of_measurement || "mm/h";
+    const windUnit = states[entities.WindSpeed]?.attributes.unit_of_measurement || "m/s";
+    this.#chip(details, "rainfall", `1시간 강수량 - ${raw(sensor("Rainfall"), " " + rainUnit.replace(/\/h$/, ""))}`, "mdi:weather-pouring", "blue");
     top.append(pictureButton, temperature, details);
 
     const chips = element("div", "chip-row");
     this.#chip(chips, "humidity", `습도 ${raw(sensor("Humidity"), " %")}`, "mdi:water-percent", "blue");
     this.#chip(chips, "feel", `체감 ${raw(sensor("TodayFeelTemp"), "°")}`, "mdi:thermometer", "deep-orange");
-    this.#chip(chips, "wind", `${raw(sensor("WindBearing"), "풍")} ${raw(sensor("WindSpeed"), "m/s")}`, "mdi:weather-windy", "green");
+    this.#chip(chips, "wind", `${raw(sensor("WindBearing"), "풍")} ${raw(sensor("WindSpeed"), windUnit)}`, "mdi:weather-windy", "green");
 
     const air = element("div", "chip-row");
     for (const [target, text, key, name] of [

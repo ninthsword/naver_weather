@@ -270,6 +270,11 @@ export function labelRed(offset, workdayStates, weekday) {
   return workdayStates == null ? weekday === 0 || weekday === 6 : workdayStates[offset] === "off";
 }
 
+export function weatherCode(attributes) {
+  if (attributes.weathertype) return attributes.weathertype;
+  return /^wt\d+,/.test(attributes.attribution) ? attributes.attribution.split(",")[0] : null;
+}
+
 export function locationLabel(entityName, deviceName, locationInfo) {
   const fullName = stateText(entityName);
   const prefix = deviceName ? deviceName + " " : "";
