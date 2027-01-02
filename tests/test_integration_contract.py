@@ -123,12 +123,16 @@ def install_home_assistant_shims() -> None:
     _set_attributes(components, weather=weather)
 
     class ConfigEntry:
-        pass
+        @classmethod
+        def __class_getitem__(cls, item):
+            return cls
 
     class ConfigEntryNotReady(Exception):
         pass
 
     class ConfigFlow:
+        entry: object
+
         def __init_subclass__(cls, **kwargs):
             super().__init_subclass__()
 
@@ -147,16 +151,26 @@ def install_home_assistant_shims() -> None:
         def async_show_form(self, **kwargs):
             return {"type": "form", **kwargs}
 
-    class OptionsFlow:
+        def add_suggested_values_to_schema(self, schema, values):
+            for key in schema:
+                if values and key in values:
+                    key.description = {"suggested_value": values[key]}
+            return schema
+
+        def _get_reconfigure_entry(self):
+            return self.entry
+
+        def async_update_reload_and_abort(self, entry, **kwargs):
+            for key, value in kwargs.items():
+                setattr(entry, key, value)
+            return self.async_abort(reason="reconfigure_successful")
+
+    class OptionsFlowWithReload(ConfigFlow):
+        automatic_reload = True
+
         @property
         def config_entry(self):
-            raise ValueError("Unavailable before HA initializes the flow")
-
-        def async_create_entry(self, **kwargs):
-            return {"type": "create_entry", **kwargs}
-
-        def async_show_form(self, **kwargs):
-            return {"type": "form", **kwargs}
+            return self.entry
 
     class DataUpdateCoordinator:
         @classmethod
@@ -236,6 +250,9 @@ def install_home_assistant_shims() -> None:
             self.key = key
             self.data = None
 
+        async def async_remove(self):
+            self.data = None
+
         async def async_load(self):
             return self.data
 
@@ -244,8 +261,11 @@ def install_home_assistant_shims() -> None:
 
     _set_attributes(storage, Store=Store)
     _set_attributes(config_entries, ConfigFlow=ConfigFlow)
-    _set_attributes(config_entries, OptionsFlow=OptionsFlow)
-    _set_attributes(config_entries, SOURCE_IMPORT="import")
+    _set_attributes(config_entries, OptionsFlowWithReload=OptionsFlowWithReload)
+    _module("homeassistant.util")
+    _set_attributes(_module("homeassistant.util.hass_dict"), HassKey=str)
+    _set_attributes(const, Platform=types.SimpleNamespace(WEATHER="weather", SENSOR="sensor"))
+    _set_attributes(config_validation, config_entry_only_config_schema=lambda domain: domain)
     _set_attributes(core, HomeAssistant=object)
     _set_attributes(core, callback=lambda function: function)
     _set_attributes(config_validation, string=str)
@@ -350,6 +370,12 @@ class FakeEntry:
         self.entry_id = "entry"
 
 
+def _options_flow(entry):
+    flow = config_flow_module.OptionsFlowHandler()
+    flow.entry = entry
+    return flow
+
+
 class FakeHass:
     """Supply the state and config surfaces used by the API and coordinator."""
 
@@ -402,7 +428,11 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertTrue(INTEGRATION.is_dir())
         self.assertFalse((REPOSITORY / "custom_components" / "naver_weather").exists())
         manifest = (INTEGRATION / "manifest.json").read_text(encoding="utf-8")
-        self.assertIn('"domain": "naver_weather_custom"', manifest)
+        parsed = json.loads(manifest)
+        self.assertEqual(parsed["domain"], const_module.DOMAIN)
+        self.assertEqual(parsed["integration_type"], "service")
+        self.assertEqual(list(parsed), ["domain", "name", *sorted(set(parsed) - {"domain", "name"})])
+        self.assertEqual(integration_module.CONFIG_SCHEMA, const_module.DOMAIN)
         self.assertIn("custom_components/naver_weather_custom/", (REPOSITORY / "README.md").read_text(encoding="utf-8"))
 
     def test_dust_device_classes_match_particle_sizes(self):
@@ -542,53 +572,22 @@ class IntegrationContractTest(unittest.TestCase):
                 self.assertIs(coordinator.has_recent_data, recent)
                 self.assertEqual(coordinator.listener_updates, 0 if recent else 1)
 
-    def test_unload_platforms_success_cleans_up_and_false_preserves_state(self):
-        entry = types.SimpleNamespace(entry_id="entry")
-
-        for unload_result, should_clean in ((True, True), (False, False)):
-            with self.subTest(unload_result=unload_result):
-                manager = types.SimpleNamespace(
-                    async_unload_platforms=AsyncMock(return_value=unload_result)
-                )
-                hass = types.SimpleNamespace(
-                    config_entries=manager,
-                    data={
-                        const_module.DOMAIN: {
-                            "api": {entry.entry_id: object()},
-                            "coordinators": {entry.entry_id: object()},
-                        }
-                    },
-                )
-
-                result = asyncio.run(integration_module.async_unload_entry(hass, entry))
-
-                self.assertEqual(should_clean, result)
-                manager.async_unload_platforms.assert_awaited_once_with(
-                    entry, const_module.PLATFORMS
-                )
-                for collection in hass.data[const_module.DOMAIN].values():
-                    self.assertEqual(0 if should_clean else 1, len(collection))
+    def test_unload_returns_platform_result_and_preserves_shared_state(self):
+        entry = FakeEntry()
+        for result in (True, False):
+            unload = AsyncMock(return_value=result)
+            hass = types.SimpleNamespace(config_entries=types.SimpleNamespace(async_unload_platforms=unload), data={})
+            shared = integration_module.get_domain_data(hass)
+            self.assertIs(asyncio.run(integration_module.async_unload_entry(hass, entry)), result)
+            unload.assert_awaited_once_with(entry, const_module.PLATFORMS)
+            self.assertIs(integration_module.get_domain_data(hass), shared)
 
     def test_unload_platforms_exception_propagates_without_cleanup(self):
-        entry = types.SimpleNamespace(entry_id="entry")
-        error = RuntimeError("platform unload failed")
-        manager = types.SimpleNamespace(
-            async_unload_platforms=AsyncMock(side_effect=error)
-        )
-        hass = types.SimpleNamespace(
-            config_entries=manager,
-            data={
-                const_module.DOMAIN: {
-                    "api": {entry.entry_id: object()},
-                    "coordinators": {entry.entry_id: object()},
-                }
-            },
-        )
-
+        unload = AsyncMock(side_effect=RuntimeError("platform unload failed"))
+        hass = types.SimpleNamespace(config_entries=types.SimpleNamespace(async_unload_platforms=unload), data={})
         with self.assertRaisesRegex(RuntimeError, "platform unload failed"):
-            asyncio.run(integration_module.async_unload_entry(hass, entry))
-        self.assertIn(entry.entry_id, hass.data[const_module.DOMAIN]["api"])
-        self.assertIn(entry.entry_id, hass.data[const_module.DOMAIN]["coordinators"])
+            asyncio.run(integration_module.async_unload_entry(hass, FakeEntry()))
+        self.assertEqual(hass.data, {})
 
     def test_weather_cast_optional_blind_label_is_safe(self):
         cases = (
@@ -617,10 +616,9 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertIs(device.coordinator, coordinator)
         self.assertTrue(device.available)
         self.assertEqual(device.unique_id, "서울 날씨:Metric")
-        self.assertEqual(set(api.unique), {"서울 날씨:Metric"})
-        self.assertNotIn(None, api.unique)
-        self.assertIs(device.register.__self__, api)
-        self.assertIs(device.unregister.__self__, api)
+        self.assertFalse(hasattr(api, "unique"))
+        self.assertFalse(hasattr(device, "register"))
+        self.assertFalse(hasattr(device, "unregister"))
 
         coordinator.last_update_success = False
         self.assertFalse(device.available)
@@ -755,13 +753,13 @@ class IntegrationContractTest(unittest.TestCase):
         sensor_source = (INTEGRATION / "sensor.py").read_text(encoding="utf-8")
         weather_source = (INTEGRATION / "weather.py").read_text(encoding="utf-8")
         self.assertIn("async_config_entry_first_refresh", init_source)
-        self.assertIn('"coordinators"', init_source)
+        self.assertIn("entry.runtime_data = NWeatherRuntimeData", init_source)
         self.assertIn("CoordinatorEntity", device_source)
         self.assertIn("self.coordinator.last_update_success", device_source)
         self.assertIn("return False", device_source)
         self.assertNotIn("await self.api.update()", device_source)
-        self.assertIn('["coordinators"][config_entry.entry_id]', sensor_source)
-        self.assertIn('["coordinators"][config_entry.entry_id]', weather_source)
+        self.assertIn("config_entry.runtime_data", sensor_source)
+        self.assertIn("config_entry.runtime_data", weather_source)
         self.assertNotIn("async def async_update", weather_source)
 
     def test_new_entries_use_canonical_area_without_legacy_identity_rewrites(self):
@@ -787,7 +785,8 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertIn("CONF_TODAY", source)
         self.assertIn("vol.Optional(CONF_TODAY, default=False)", source)
         self.assertNotIn("vol.Optional(CONF_AREA", source.split("class OptionsFlowHandler", 1)[1])
-        options = config_flow_module.OptionsFlowHandler(FakeEntry("서울", today=True))
+        options = _options_flow(FakeEntry("서울", today=True))
+        self.assertTrue(options.automatic_reload)
         result = asyncio.run(options.async_step_init())
         self.assertEqual(list(result["data_schema"]), ["today", "browser_url"])
         self.assertEqual(result["data_schema"], {"today": bool, "browser_url": str})
@@ -815,8 +814,9 @@ class IntegrationContractTest(unittest.TestCase):
                 if name == "translations/ko.json":
                     self.assertTrue(any("가" <= char <= "힣" for char in label))
                     self.assertTrue(any("가" <= char <= "힣" for char in error))
-                    self.assertIn("선택", label)
-                    self.assertIn("직접 요청", label)
+                    description = options["step"]["init"]["data_description"]["browser_url"]
+                    self.assertIn("선택", description)
+                    self.assertIn("직접 요청", description)
 
     def test_browser_address_is_read_from_current_options(self):
         entry = FakeEntry()
@@ -890,7 +890,7 @@ class IntegrationContractTest(unittest.TestCase):
             ("https://[fe80::1%25]", False),
         ):
             with self.subTest(address=address):
-                flow = config_flow_module.OptionsFlowHandler(FakeEntry())
+                flow = _options_flow(FakeEntry())
                 result = asyncio.run(flow.async_step_init({"today": False, "browser_url": address}))
                 if expected is False:
                     self.assertEqual(result["type"], "form")
@@ -906,11 +906,11 @@ class IntegrationContractTest(unittest.TestCase):
         self.assertTrue(api_module.NWeatherAPI(FakeHass(), FakeEntry(today=True), 1).today)
 
         for expected in (True, False):
-            options = config_flow_module.OptionsFlowHandler(FakeEntry(today=expected))
+            options = _options_flow(FakeEntry(today=expected))
             form = asyncio.run(options.async_step_init())
             self.assertEqual(next(iter(form["data_schema"])).default, expected)
 
-        legacy_options = config_flow_module.OptionsFlowHandler(FakeEntry())
+        legacy_options = _options_flow(FakeEntry())
         legacy_form = asyncio.run(legacy_options.async_step_init())
         self.assertTrue(next(iter(legacy_form["data_schema"])).default)
 
@@ -954,7 +954,7 @@ class IntegrationContractTest(unittest.TestCase):
             "서울 날씨:Humidity",
             "서울 날씨:Naver Weather Custom",
         }
-        self.assertEqual(set(api.unique), expected_ids)
+        self.assertEqual({entity.unique_id for entity in entities}, expected_ids)
         for entity in entities:
             self.assertEqual(entity.unique_id, entity._attr_unique_id)
             self.assertEqual(
@@ -1283,20 +1283,19 @@ class LocationForecastContractTest(unittest.TestCase):
             with self.subTest(coordinate_area=coordinate_area):
                 self.assertEqual(catalog.location_address("서울특별시", "응암동", coordinate_area), expected)
 
-    def test_new_entry_and_import_keep_safe_values_and_reject_unverified_input(self):
+    def test_new_entry_separates_options_and_rejects_unverified_input(self):
         flow = config_flow_module.ConfigFlow()
         flow.hass, flow._async_current_entries = FakeHass(), list
-        for method in (flow.async_step_user, flow.async_step_import):
-            approved = asyncio.run(method({"area": "서울 명동 123호", "today": True}))
-            self.assertEqual(approved, {
-                "type": "create_entry", "title": "서울특별시 중구 명동",
-                "data": {"area": "서울특별시 중구 명동", "today": True},
-            })
-        unavailable = {"area": "비공개시험표식 123호"}
+        self.assertFalse(hasattr(flow, "async_step_import"))
+        approved = asyncio.run(flow.async_step_user({"area": "서울 명동 123호", "today": True}))
+        self.assertEqual(approved, {
+            "type": "create_entry", "title": "서울특별시 중구 명동",
+            "data": {"area": "서울특별시 중구 명동"}, "options": {"today": True},
+        })
+        unavailable = {"area": "비공개시험표식 123호", "today": True}
         user = asyncio.run(flow.async_step_user(unavailable))
-        yaml = asyncio.run(flow.async_step_import(unavailable))
         self.assertEqual(user["errors"], {"area": "invalid_area"})
-        self.assertEqual(yaml, {"type": "abort", "reason": "invalid_area"})
+        self.assertEqual({key: key.description["suggested_value"] for key in user["data_schema"] if key.description}, unavailable)
 
     def test_unverified_explicit_area_never_opens_http_session(self):
         api = api_module.NWeatherAPI(FakeHass(), FakeEntry(options={"browser_url": "https://browser.invalid"}), 1)
@@ -1551,7 +1550,7 @@ class LocationForecastContractTest(unittest.TestCase):
             asyncio.run(coordinator.async_config_entry_first_refresh())
             self.assertEqual(parse_qs(urlsplit(session.get.await_args_list[0].args[0]).query),
                              {"query": ["서울특별시 종로구 사직동 날씨"]})
-            fetch = api.hass.data[f"{const_module.DOMAIN}_fetch"]
+            fetch = integration_module.get_domain_data(api.hass).fetch
             self.assertEqual(fetch.last_end, 100.0)
             api.hass.states.clear()
             session.get.reset_mock()
@@ -1628,7 +1627,7 @@ class LocationForecastContractTest(unittest.TestCase):
         self._update_api(api)
         self.assertIsNone(api.result["Humidity"])
 
-    def test_location_ids_device_metadata_and_callbacks_do_not_follow_the_phone(self):
+    def test_location_ids_device_metadata_do_not_follow_the_phone(self):
         api = self._location_api()
         coordinator = types.SimpleNamespace(last_update_success=True)
         sensor = sensor_module.NWeatherSensor(const_module.NOW_TEMP, api, coordinator)
@@ -1637,18 +1636,15 @@ class LocationForecastContractTest(unittest.TestCase):
         )
         self.assertEqual(sensor.unique_id, "location_entry:NowTemp")
         self.assertEqual(weather.unique_id, "location_entry:Naver Weather Custom")
-        callback = Mock()
-        api.register_update_state(sensor.unique_id, callback)
+        self.assertFalse(hasattr(api, "register_update_state"))
         for locality in ("서울특별시 중구", "부산광역시 해운대구"):
             api.hass.states[api.location_entity] = types.SimpleNamespace(attributes={
                 "Locality": locality, "Sub Locality": "명동"
             })
-            api.device_update("NowTemp")
             self.assertEqual(sensor.unique_id, "location_entry:NowTemp")
             self.assertEqual(sensor.device_info["identifiers"], {(const_module.DOMAIN, "location_entry")})
             self.assertEqual(sensor.device_info["name"], "Naver Weather Custom 현재 위치")
             self.assertNotIn("configuration_url", sensor.device_info)
-        self.assertEqual(callback.call_count, 2)
         with patch.object(api, "set_data", side_effect=api.entry.data.__setitem__):
             self.assertEqual(weather.name, "Naver Weather Custom 1")
             self.assertEqual(weather.name, "현재 위치")
@@ -1656,10 +1652,8 @@ class LocationForecastContractTest(unittest.TestCase):
     def test_both_forecast_sensors_are_added_without_extending_weather_info(self):
         api = api_module.NWeatherAPI(FakeHass(), FakeEntry(), 3)
         coordinator = types.SimpleNamespace(last_update_success=True)
-        hass = types.SimpleNamespace(data={const_module.DOMAIN: {
-            "api": {api.entry.entry_id: api},
-            "coordinators": {api.entry.entry_id: coordinator},
-        }})
+        hass = api.hass
+        api.entry.runtime_data = integration_module.NWeatherRuntimeData(api, coordinator)
         add_entities = Mock()
         asyncio.run(sensor_module.async_setup_entry(hass, api.entry, add_entities))
         entities = add_entities.call_args.args[0]
@@ -1743,7 +1737,7 @@ class LocationForecastContractTest(unittest.TestCase):
             }))
         self.assertEqual(result, {
             "type": "create_entry", "title": "현재 위치",
-            "data": {"location_entity": "sensor.synthetic_location", "today": True},
+            "data": {"location_entity": "sensor.synthetic_location"}, "options": {"today": True},
         })
         self.assertEqual(flow.unique_id, "location:sensor.synthetic_location")
         for attributes in (None, {}, {"Locality": "N/A"}, {"Locality": "& &"}, {"Locality": 1}):
@@ -1778,8 +1772,9 @@ class LocationForecastContractTest(unittest.TestCase):
                 self.assertIn("Locality", error)
                 if name == "translations/ko.json":
                     self.assertIn("위치 센서", label)
-                    self.assertIn("지역", label)
-                    self.assertIn("무시", label)
+                    description = config["step"]["user"]["data_description"]["location_entity"]
+                    self.assertIn("지역", description)
+                    self.assertIn("무시", description)
                     self.assertTrue(any("가" <= char <= "힣" for char in error))
 
 

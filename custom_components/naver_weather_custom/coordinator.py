@@ -1,7 +1,6 @@
 """Shared update coordinator for the Naver Weather integration."""
 
 import asyncio
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from time import monotonic, time
 from typing import cast
@@ -14,6 +13,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api_nweather import EmptyWeatherResponse, NWeatherAPI, has_usable_weather
 from .const import BRAND, DEFAULT_AREA, DOMAIN, NOW_TEMP, NOW_WEATHER, LocationMethod
+from .runtime import get_domain_data
 
 UPDATE_INTERVAL = timedelta(minutes=10)
 _LOCATION_RETRY_INTERVAL = timedelta(minutes=2)
@@ -23,14 +23,6 @@ FETCH_GAP = 30.0
 STALE_DATA_LIMIT = timedelta(hours=1)
 STORAGE_VERSION = 1
 _DATETIME_KEY = "__datetime__"
-
-
-@dataclass
-class _FetchState:
-    """Coordinate location refreshes across entries for this HA run."""
-
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    last_end: float | None = None
 
 
 def _encode(value: object) -> object:
@@ -87,11 +79,9 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
         """Refresh the API payload and expose it to all subscribed entities."""
         self._refresh_starts += 1
         started = self._refresh_starts
-        fetch: _FetchState | None = self.hass.data.get(f"{DOMAIN}_fetch")
-        if fetch is None:
-            fetch = self.hass.data[f"{DOMAIN}_fetch"] = _FetchState()
-
-        is_current_location = self.api.location_entity is not None
+        fetch = get_domain_data(self.hass).fetch
+        location_entity = self.api.location_entity
+        is_current_location = location_entity is not None
         area = alternate = None
         coordinate_area = None
         method = LocationMethod.FIXED_AREA
@@ -168,6 +158,8 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
             if not self.has_recent_data and (not is_current_location or not self.last_update_success):
                 self.async_update_listeners()
             raise
+        if self._fetch_shutdown or self.api.location_entity != location_entity:
+            return self.data
         if self._committed_start > started:
             return self.data
         self._committed_start = started
@@ -178,6 +170,7 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
         self._last_good_at = time()
         self._retaining_data = False
         payload = cast(dict[str, object], _encode({
+            "target": self.api.configured_target,
             "saved_at": self._last_good_at,
             "location_method": method.value,
             "coordinate_area": self.coordinate_area,
@@ -191,6 +184,11 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
         remaining = UPDATE_INTERVAL.total_seconds() - (monotonic() - fetch_started)
         self.update_interval = timedelta(seconds=max(remaining, 0.0) + 1)
         return self.api.result
+
+    async def async_forget_target(self) -> None:
+        """Stop writes and cancel this store's pending save before reconfiguration."""
+        self._fetch_shutdown = True
+        await self._store.async_remove()
 
     async def async_shutdown(self) -> None:
         """Stop a queued location refresh when its config entry unloads."""
@@ -212,6 +210,13 @@ class NWeatherDataUpdateCoordinator(DataUpdateCoordinator[dict[str, object]]):
             stored = await self._store.async_load()
             if not isinstance(stored, dict):
                 return False
+            stored_target = stored.get("target")
+            if stored_target is not None:
+                if self.api.location_entity is None and self.api.fixed_area is None:
+                    if not isinstance(stored_target, str) or not stored_target.startswith("fixed:"):
+                        return False
+                elif stored_target != self.api.configured_target:
+                    return False
             saved_at = float(cast(float | str, stored["saved_at"]))
             age = time() - saved_at
             result, forecast = _decode(stored["result"]), _decode(stored["forecast"])

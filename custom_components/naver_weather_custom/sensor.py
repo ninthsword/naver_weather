@@ -6,16 +6,18 @@ from homeassistant.components.weather import Forecast
 
 from .const import DOMAIN, WEATHER_INFO
 from .nweather_device import NWeatherDevice
+from .runtime import NWeatherConfigEntry
 from .weather import build_daily_forecast, build_hourly_forecast
 
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_setup_entry(hass, config_entry, async_add_entities):
+async def async_setup_entry(hass, config_entry: NWeatherConfigEntry, async_add_entities):
     """Set up sensor for Naver Weather sensors."""
 
-    api = hass.data[DOMAIN]["api"][config_entry.entry_id]
-    coordinator = hass.data[DOMAIN]["coordinators"][config_entry.entry_id]
+    runtime = config_entry.runtime_data
+    api = runtime.api
+    coordinator = runtime.coordinator
 
     def async_add_entity():
         """Add sensor from sensor."""

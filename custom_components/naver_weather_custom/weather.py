@@ -26,7 +26,6 @@ from .api_nweather import KST, filter_daily_forecast_rows
 from .const import (
     ATTR_RETAINED_WEATHER_UPDATED_AT,
     CONDITION,
-    DOMAIN,
     LOCATION,
     NOW_HUMI,
     NOW_TEMP,
@@ -35,6 +34,7 @@ from .const import (
     WIND_SPEED,
 )
 from .nweather_device import NWeatherDevice
+from .runtime import NWeatherConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -169,11 +169,12 @@ def condition_daily(am, pm):
     return am
 
 
-async def async_setup_entry(hass, config_entry, async_add_entities):
+async def async_setup_entry(hass, config_entry: NWeatherConfigEntry, async_add_entities):
     """Add a entity from a config_entry."""
 
-    api = hass.data[DOMAIN]["api"][config_entry.entry_id]
-    coordinator = hass.data[DOMAIN]["coordinators"][config_entry.entry_id]
+    runtime = config_entry.runtime_data
+    api = runtime.api
+    coordinator = runtime.coordinator
 
     def async_add_entity():
         """Add sensor from sensor."""

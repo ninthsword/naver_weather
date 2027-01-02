@@ -7,7 +7,7 @@ import logging
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DEVICE_REG, DEVICE_UNREG, DOMAIN
+from .const import DOMAIN
 from .coordinator import NWeatherDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -33,9 +33,6 @@ class NWeatherBase:
             sw_version=self.api.version,
             **({"configuration_url": self.api.configuration_url} if self.api.location_entity is None else {}),
         )
-        self.api.init_device(self.unique_id)
-        self.register = self.api.get_device(self.unique_id, DEVICE_REG)
-        self.unregister = self.api.get_device(self.unique_id, DEVICE_UNREG)
 
     @property
     def unique_id(self) -> str:

@@ -249,7 +249,7 @@ def steps(page: Page, base: str, shots: Shots) -> None:
 
     screen = "options flow"
     page.get_by_role("button", name=re.compile("^(구성|설정)$")).filter(visible=True).first.click()
-    see_text(page, "네이버 날씨 사용자설정.", screen, exact=True)
+    see_text(page, "네이버 날씨 사용자설정", screen, exact=True)
     see_text(page, "주간예보에 오늘날씨 포함", screen)
     shots.take(page, "07-options")
     page.get_by_role("button", name=re.compile("^(확인|제출)$")).click()

@@ -26,10 +26,6 @@ from .const import (
     CONF_LOCATION_ENTITY,
     CONF_TODAY,
     DEFAULT_AREA,
-    DEVICE_REG,
-    DEVICE_UNREG,
-    DEVICE_UPDATE,
-    DOMAIN,
     FEEL_TEMP,
     LOCATION,
     MAX_TEMP,
@@ -70,6 +66,7 @@ from .query_area import (
     search_query,
     search_url,
 )
+from .runtime import get_domain_data
 
 if TYPE_CHECKING:
     from .weather import NWeatherMain
@@ -667,12 +664,11 @@ class NWeatherAPI:
         self.model = MODEL
         self.brand = BRAND.lower()
         self.brand_name = BRAND
-        self.unique = {}
 
     @property
     def _last_location_area(self) -> str | None:
         """Return this entry's last address of the Core run, kept across setup retries."""
-        return self.hass.data.get(DOMAIN, {}).get("remembered_areas", {}).get(self.entry.entry_id)
+        return get_domain_data(self.hass).remembered_areas.get(self.entry.entry_id)
 
     @_last_location_area.setter
     def _last_location_area(self, area: str) -> None:
@@ -680,13 +676,19 @@ class NWeatherAPI:
         get_entry = getattr(config_entries, "async_get_entry", None)
         if callable(get_entry) and get_entry(self.entry.entry_id) is None:
             return
-        domain_data = self.hass.data.setdefault(DOMAIN, {})
-        domain_data.setdefault("remembered_areas", {})[self.entry.entry_id] = area
+        get_domain_data(self.hass).remembered_areas[self.entry.entry_id] = area
 
     @property
     def logger(self):
         """Return the integration logger for the update coordinator."""
         return _LOGGER
+
+    @property
+    def configured_target(self) -> str:
+        """Identify the configured source of retained weather."""
+        if self.location_entity is not None:
+            return f"location:{self.location_entity}"
+        return f"fixed:{self.fixed_area or self.entity_key}"
 
     @property
     def configured_area(self) -> object:
@@ -764,6 +766,8 @@ class NWeatherAPI:
             region = catalog.weather_area(region, fixed=False) if region is not None else None
             if region is not None and " " not in region:
                 region = None
+        if location_entity != self.location_entity:
+            return None
         named_area = self._named_location_area(attributes, region)
         if region is not None:
             area = search_query(region)
@@ -812,36 +816,6 @@ class NWeatherAPI:
         """Read the current optional service address without requiring a reload."""
         return browser_origin(self.entry.options.get(CONF_BROWSER_URL)) or ""
 
-
-    def init_device(self, unique_id):
-        """Initialize device."""
-        self.unique[unique_id] = {
-            DEVICE_UPDATE: None,
-            DEVICE_REG: self.register_update_state,
-            DEVICE_UNREG: self.unregister_update_state,
-        }
-
-    def get_device(self, unique_id, key):
-        """Get device info."""
-        return self.unique.get(unique_id, {}).get(key)
-
-    def device_update(self, device_id):
-        """Update device state."""
-        unique_id = f"{self.entity_key}:{device_id}"
-        device_update = self.unique.get(unique_id, {}).get(DEVICE_UPDATE)
-        if device_update is not None:
-            device_update()
-
-    def register_update_state(self, unique_id, cb):
-        """Register device update function to update entity state."""
-        if not self.unique[unique_id].get(DEVICE_UPDATE):
-            self.unique[unique_id][DEVICE_UPDATE] = cb
-
-    def unregister_update_state(self, unique_id):
-        """Unregister device update function."""
-        if self.unique[unique_id][DEVICE_UPDATE] is not None:
-            self.unique[unique_id][DEVICE_UPDATE] = None
-            
     @overload
     def _bs4_select_one(self, bs4: HtmlNode, selector: str, bText: Literal[True] = True, tag: str = "") -> str | None: ...
 

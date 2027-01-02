@@ -1,11 +1,10 @@
 """Const for Naver Weather."""
 from enum import StrEnum
 
-import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import (
     PERCENTAGE,
+    Platform,
     UnitOfDensity,
     UnitOfSpeed,
     UnitOfTemperature,
@@ -15,12 +14,7 @@ from homeassistant.const import (
 DOMAIN = "naver_weather_custom"
 BRAND = "Naver Weather Custom"
 MODEL = "NWeather"
-PLATFORMS = ["weather", "sensor"]
-
-DEVICE_STATE = "state"
-DEVICE_UPDATE = "update"
-DEVICE_REG = "register"
-DEVICE_UNREG = "unregister"
+PLATFORMS: list[Platform] = [Platform.WEATHER, Platform.SENSOR]
 
 SW_VERSION = "2.5.3.20"
 BSE_URL = "https://search.naver.com/search.naver?query={}"
@@ -42,20 +36,6 @@ class LocationMethod(StrEnum):
     COORDINATE_BOUNDARY = "coordinate_boundary"
     SENSOR_ADDRESS = "sensor_address"
     REMEMBERED_ADDRESS = "remembered_address"
-
-
-OPT_SCAN_INT = "scan_interval"
-DEFAULT_SCAN_INT = 15
-
-
-def int_between(min_int, max_int):
-    """Return an integer between 'min_int' and 'max_int'."""
-    return vol.All(vol.Coerce(int), vol.Range(min=min_int, max=max_int))
-
-
-NW_OPTIONS = [
-    (CONF_AREA, DEFAULT_AREA, cv.string),
-]
 
 
 CONDITIONS = {

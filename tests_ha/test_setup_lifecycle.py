@@ -1,14 +1,21 @@
 """Exercise actual HA setup, refresh, forecast services, and unload offline."""
 
+import json
 import logging
+import re
 from asyncio import Event
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote_plus
 
 import pytest
 from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
-from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+    ConfigEntryState,
+)
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
@@ -19,9 +26,9 @@ from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
+from custom_components.naver_weather_custom import CONFIG_SCHEMA, query_area
 from custom_components.naver_weather_custom import api_nweather as api_module
 from custom_components.naver_weather_custom import coordinator as coordinator_module
-from custom_components.naver_weather_custom import query_area
 from custom_components.naver_weather_custom.api_nweather import NWeatherAPI
 from custom_components.naver_weather_custom.const import (
     ATTR_RETAINED_WEATHER_UPDATED_AT,
@@ -37,6 +44,7 @@ from custom_components.naver_weather_custom.const import (
     PUBLIC_TIME_H,
     WEATHER_INFO,
 )
+from custom_components.naver_weather_custom.runtime import get_domain_data
 from custom_components.naver_weather_custom.sensor import NWeatherForecastSensor
 from custom_components.naver_weather_custom.weather import NWeatherMain
 from tests_ha._ha_compat import MockConfigEntry, async_fire_time_changed
@@ -73,7 +81,7 @@ async def test_setup_refresh_forecast_and_unload(hass):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.LOADED and calls == 1
-        coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+        coordinator = entry.runtime_data.coordinator
         entity_id = er.async_get(hass).async_get_entity_id(
             "weather", DOMAIN, "날씨:Naver Weather Custom"
         )
@@ -96,8 +104,7 @@ async def test_setup_refresh_forecast_and_unload(hass):
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.NOT_LOADED
-        assert entry.entry_id not in hass.data[DOMAIN]["api"]
-        assert entry.entry_id not in hass.data[DOMAIN]["coordinators"]
+        assert not hasattr(entry, "runtime_data")
         assert not coordinator._listeners
 
 
@@ -127,7 +134,7 @@ async def test_forbidden_refreshes_keep_last_value_for_one_hour(hass):
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+        coordinator = entry.runtime_data.coordinator
         entity_id = er.async_get(hass).async_get_entity_id(
             "weather", DOMAIN, "날씨:Naver Weather Custom"
         )
@@ -197,7 +204,7 @@ async def test_restart_during_refusal_starts_from_recent_stored_values(hass, has
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.LOADED
-        coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+        coordinator = entry.runtime_data.coordinator
         entity_id = er.async_get(hass).async_get_entity_id(
             "weather", DOMAIN, "날씨:Naver Weather Custom"
         )
@@ -343,7 +350,7 @@ async def test_forecast_sensors_match_services_on_setup_and_clear_on_weather_rem
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        api = hass.data[DOMAIN]["api"][entry.entry_id]
+        api = entry.runtime_data.api
         registry = er.async_get(hass)
         weather_id = registry.async_get_entity_id("weather", DOMAIN, "날씨:Naver Weather Custom")
         assert weather_id is not None and api.weather_entity is not None
@@ -427,12 +434,12 @@ async def test_location_queries_change_on_refresh_while_all_entry_ids_stay_stabl
         assert fixed_device.configuration_url == _search_url("대전광역시 날씨")
         weather_id = moving_ids[f"location_{moving.entry_id}:Naver Weather Custom"]
         assert hass.states.get(weather_id) is not None
-        moving_weather = hass.data[DOMAIN]["api"][moving.entry_id].weather_entity
+        moving_weather = moving.runtime_data.api.weather_entity
         assert moving_weather is not None and moving_weather.entity_id == weather_id
         assert moving_weather.name == "현재 위치"
 
         hass.states.async_set(location_entity, "synthetic", {"Locality": "부산광역시 해운대구", "Sub Locality": "중1동"})
-        coordinator = hass.data[DOMAIN]["coordinators"][moving.entry_id]
+        coordinator = moving.runtime_data.coordinator
         await coordinator.async_refresh()
         await hass.async_block_till_done()
         assert sorted(queries[:2]) == sorted([(moving.entry_id, "서울특별시 중구 명동 날씨"), (fixed.entry_id, "대전광역시 날씨")])
@@ -556,9 +563,17 @@ def _location_replies(locations):
     }
 
 
-@pytest.mark.parametrize("rename", [False, True])
+@pytest.mark.parametrize(
+    ("rename", "stored_target", "restored"),
+    [
+        (False, None, True),
+        (True, None, True),
+        (False, "fixed:서울특별시 중구 명동", True),
+        (False, "location:sensor.other", False),
+    ],
+)
 async def test_temporary_catalog_failure_retries_with_the_same_api_and_keeps_user_names(
-    hass, hass_storage, caplog, monkeypatch, rename,
+    hass, hass_storage, caplog, monkeypatch, rename, stored_target, restored,
 ):
     raw = "서울 중구 명동"
     canonical = "서울특별시 중구 명동"
@@ -581,6 +596,8 @@ async def test_temporary_catalog_failure_retries_with_the_same_api_and_keeps_use
         "saved_at": 1000.0, "result": {NOW_TEMP[0]: 13.8},
         "forecast": [], "forecast_hour": [], "weathertype": "",
     }}
+    if stored_target is not None:
+        hass_storage[key]["data"]["target"] = stored_target
     monkeypatch.setattr(coordinator_module, "time", lambda: 1100.0)
     ready = False
     read_regions = query_area.public_admin_labels
@@ -597,9 +614,13 @@ async def test_temporary_catalog_failure_retries_with_the_same_api_and_keeps_use
     monkeypatch.setattr(hass.bus, "_debug", True)
     try:
         with caplog.at_level(logging.DEBUG):
-            assert await hass.config_entries.async_setup(entry.entry_id)
+            assert (await hass.config_entries.async_setup(entry.entry_id)) is restored
             await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+        if not restored:
+            assert entry.state is ConfigEntryState.SETUP_RETRY
+            assert not hasattr(entry, "runtime_data")
+            return
+        coordinator = entry.runtime_data.coordinator
         assert coordinator.has_recent_data and coordinator.data[NOW_TEMP[0]] == 13.8
         assert entry.title == "네이버 날씨" and entry.data["catalog_title_source"] == "data"
         assert raw not in caplog.text
@@ -681,7 +702,7 @@ async def test_empty_coordinate_weather_uses_the_same_reading_address(hass, hass
     ]
     resolve.assert_called_once_with(0.5, 0.5)
 
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     api = coordinator.api
     assert api.result_area == f"{named_area} 날씨"
     assert api.forecast[0]["temperature"] == 2
@@ -755,7 +776,7 @@ async def test_current_location_does_not_retry_ineligible_alternates(hass, monke
     monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     assert coordinator.last_location_method == "coordinate_boundary"
     assert [request.args[0] for request in session.get.await_args_list] == [primary_weather, primary_air]
     saved = coordinator.data
@@ -818,7 +839,7 @@ async def test_coordinate_move_commits_only_after_weather_and_air_succeed(hass, 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     await flush_storage()
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     api = coordinator.api
     payload, daily, hourly = coordinator.data, api.forecast, api.forecast_hour
     saved = hass_storage[save_key]["data"]
@@ -930,9 +951,9 @@ async def test_current_location_retains_precise_weather(hass, monkeypatch, regio
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert [call.args[0] for call in session.get.await_args_list] == precise_urls
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     api = coordinator.api
-    fetch = hass.data[f"{DOMAIN}_fetch"]
+    fetch = get_domain_data(hass).fetch
     entity_ids = {
         item.unique_id.rsplit(":", 1)[-1]: item.entity_id
         for item in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
@@ -1030,7 +1051,7 @@ async def test_current_location_accepts_parent_on_first_lookup_and_after_empty_s
     monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     registry = er.async_get(hass)
     location_id = registry.async_get_entity_id("sensor", DOMAIN, f"location_{entry.entry_id}:{LOCATION[0]}")
     weather_id = registry.async_get_entity_id("weather", DOMAIN, f"location_{entry.entry_id}:Naver Weather Custom")
@@ -1074,7 +1095,7 @@ async def test_fresh_coordinate_weather_gets_retained_timestamp_during_no_fetch_
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     assert coordinator.last_update_success and session.get.await_count == 2
     assert coordinator.update_interval == coordinator_module.UPDATE_INTERVAL + timedelta(seconds=1)
     weather_id = er.async_get(hass).async_get_entity_id(
@@ -1118,7 +1139,7 @@ async def test_location_without_coordinates_uses_current_then_remembered_legal_d
     assert await hass.config_entries.async_setup(entry.entry_id)
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
     await hass.async_block_till_done()
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     assert [call.args[0] for call in session.get.await_args_list] == [weather_url, air_url]
     assert coordinator.last_update_success and coordinator.last_location_method == "sensor_address"
     assert coordinator.coordinate_area is None
@@ -1176,7 +1197,7 @@ async def test_shared_legal_dong_label_carries_humidity_only_within_coordinate_d
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     assert coordinator.coordinate_area == first_area and coordinator.data[NOW_HUMI[0]] == "61"
 
     current["area"] = next_area
@@ -1210,18 +1231,18 @@ async def test_in_flight_area_selection_cannot_restore_removed_entry(hass, monke
     entry.add_to_hass(hass)
     api = NWeatherAPI(hass, entry, 1)
     assert await api.async_select_area() is not None
-    assert entry.entry_id in hass.data[DOMAIN]["remembered_areas"]
+    assert entry.entry_id in get_domain_data(hass).remembered_areas
     prepare = api.async_prepare_areas
 
     async def remove_during_selection():
         catalog = await prepare()
         assert await hass.config_entries.async_remove(entry.entry_id)
-        assert entry.entry_id not in hass.data[DOMAIN]["remembered_areas"]
+        assert entry.entry_id not in get_domain_data(hass).remembered_areas
         return catalog
 
     monkeypatch.setattr(api, "async_prepare_areas", remove_during_selection)
     assert await api.async_select_area() is not None
-    assert entry.entry_id not in hass.data[DOMAIN]["remembered_areas"]
+    assert entry.entry_id not in get_domain_data(hass).remembered_areas
 
 
 async def test_setup_retry_uses_remembered_address_until_the_entry_is_removed(hass, monkeypatch):
@@ -1239,16 +1260,16 @@ async def test_setup_retry_uses_remembered_address_until_the_entry_is_removed(ha
     assert not await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.SETUP_RETRY
-    failed_api = hass.data[DOMAIN]["api"][entry.entry_id]
-    assert hass.data[DOMAIN]["remembered_areas"][entry.entry_id] == area
+    assert not hasattr(entry, "runtime_data")
+    assert get_domain_data(hass).remembered_areas[entry.entry_id] == area
 
     hass.states.async_set(location_sensor, "synthetic", {"Locality": "대전광역시"})
     replies.update(_location_replies([(area, "응암동", 21)]))
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=10))
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.state is ConfigEntryState.LOADED
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
-    assert coordinator.api is not failed_api
+    coordinator = entry.runtime_data.coordinator
+    assert coordinator.api is entry.runtime_data.api
     assert [call.args[0] for call in session.get.await_args_list] == [weather_url, weather_url, air_url]
     assert coordinator.last_location_method == "remembered_address"
 
@@ -1263,16 +1284,18 @@ async def test_setup_retry_uses_remembered_address_until_the_entry_is_removed(ha
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    assert hass.data[DOMAIN]["remembered_areas"] == {entry.entry_id: area, other_entry.entry_id: other_area}
+    assert get_domain_data(hass).remembered_areas == {entry.entry_id: area, other_entry.entry_id: other_area}
     assert await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
-    assert hass.data[DOMAIN]["remembered_areas"] == {other_entry.entry_id: other_area}
+    assert get_domain_data(hass).remembered_areas == {other_entry.entry_id: other_area}
 
 
 @pytest.mark.parametrize(
     ("has_coordinates", "stored_area", "restored"),
     [
         pytest.param(False, {}, True, id="legacy-without-coordinates"),
+        pytest.param(False, {"target": "location:sensor.other"}, False, id="different-sensor"),
+        pytest.param(False, {"target": "location:sensor.synthetic_location"}, True, id="same-sensor"),
         pytest.param(True, {}, False, id="legacy-with-coordinates"),
         pytest.param(False, {"coordinate_area": False}, True, id="non-string-stored-area"),
         pytest.param(False, {"coordinate_area": "서울특별시 중구 명동"}, True, id="reading-without-coordinates"),
@@ -1306,14 +1329,15 @@ async def test_startup_restores_only_eligible_coordinate_payload(
     await hass.async_block_till_done()
     area = coordinate_area if has_coordinates else address_area
     assert [call.args[0] for call in session.get.await_args_list] == [_search_url(f"{area} 날씨")]
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
-    assert coordinator.has_recent_data is restored
     if not restored:
+        assert not hasattr(entry, "runtime_data")
         # Home Assistant's own setup retry schedule applies, not the coordinator's interval.
         assert entry.state is ConfigEntryState.SETUP_RETRY
         return
 
     assert entry.state is ConfigEntryState.LOADED
+    coordinator = entry.runtime_data.coordinator
+    assert coordinator.has_recent_data
     assert coordinator.update_interval == timedelta(minutes=2)
     saved_area = stored_area.get("coordinate_area")
     assert coordinator.coordinate_area == (saved_area if isinstance(saved_area, str) else None)
@@ -1361,7 +1385,7 @@ async def test_native_diagnostics_only_returns_the_entrys_committed_location_met
     assert session.get.await_count == 4
 
     hass.states.async_remove(address_sensor)
-    await hass.data[DOMAIN]["coordinators"][address.entry_id].async_refresh()
+    await address.runtime_data.coordinator.async_refresh()
     assert session.get.await_count == 6
     assert await diagnostics(hass, address) == {"location_method": "센서의 마지막 주소"}
 
@@ -1480,7 +1504,8 @@ async def test_location_config_flow_stores_only_sensor_and_today_and_rejects_dup
         assert result["type"] is FlowResultType.CREATE_ENTRY
         entry = result["result"]
         assert entry.title == "현재 위치" and entry.unique_id == f"location:{location_entity}"
-        assert entry.data == {CONF_LOCATION_ENTITY: location_entity, CONF_TODAY: True}
+        assert entry.data == {CONF_LOCATION_ENTITY: location_entity}
+        assert entry.options == {CONF_TODAY: True}
         await hass.async_block_till_done()
         flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
         assert flow["type"] is FlowResultType.FORM
@@ -1523,8 +1548,182 @@ async def test_location_and_default_fixed_area_config_flows_coexist_in_either_or
             await hass.async_block_till_done()
         assert {entry.unique_id for entry in entries} == {f"location:{location_entity}", "날씨"}
         for entry in entries:
+            assert entry.options == {CONF_TODAY: False}
             if entry.unique_id == "날씨":
-                assert entry.title == "날씨" and entry.data == {CONF_AREA: "날씨", CONF_TODAY: False}
+                assert entry.title == "날씨" and entry.data == {CONF_AREA: "날씨"}
             else:
-                assert entry.title == "현재 위치" and entry.data == {CONF_LOCATION_ENTITY: location_entity, CONF_TODAY: False}
+                assert entry.title == "현재 위치" and entry.data == {CONF_LOCATION_ENTITY: location_entity}
 
+
+def test_manifest_and_flow_translations():
+    root = Path(api_module.__file__).parent
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert manifest["integration_type"] == "service"
+    assert list(manifest) == ["domain", "name", *sorted(set(manifest) - {"domain", "name"})]
+
+    def keys(value):
+        return {k: keys(v) for k, v in value.items()} if isinstance(value, dict) else None
+
+    strings = json.loads((root / "strings.json").read_text())
+    for path in ("strings.json", "translations/en.json", "translations/ko.json"):
+        text = json.loads((root / path).read_text())
+        assert keys(text) == keys(strings)
+        assert "담다 패드" not in str(text)
+        if path != "translations/ko.json":
+            assert not re.search("[가-힣]", str(text))
+        assert set(text["config"]["step"]) == {"user", "reconfigure"}
+        assert set(text["config"]["abort"]) == {"reconfigure_not_supported", "reconfigure_successful", "already_configured"}
+        for section in ("config", "options"):
+            for step in text[section]["step"].values():
+                assert set(step["data_description"]) == set(step["data"])
+
+
+async def test_yaml_setup_reports_unsupported_domain(hass, caplog):
+    CONFIG_SCHEMA({})
+    assert DOMAIN not in caplog.text
+    CONFIG_SCHEMA({DOMAIN: {}})
+    assert DOMAIN in caplog.text and "does not support YAML" in caplog.text
+
+
+async def test_today_options_reload_daily_forecast(hass, monkeypatch):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_AREA: "날씨"}, options={CONF_TODAY: True})
+    entry.add_to_hass(hass)
+
+    async def update(api):
+        _set_forecast_payload(api)
+        for offset, row in enumerate(api.forecast):
+            row["datetime"] = datetime.now(api_module.KST) + timedelta(days=offset)
+
+    monkeypatch.setattr(NWeatherAPI, "update", update)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = entry.runtime_data
+    assert runtime.coordinator.api is runtime.api
+    daily = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, "날씨:ForecastDaily")
+    assert daily and len(hass.states.get(daily).attributes["forecast"]) == 2
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(flow["flow_id"], {CONF_TODAY: False})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.runtime_data is not runtime and entry.options[CONF_TODAY] is False
+    assert [row["temperature"] for row in hass.states.get(daily).attributes["forecast"]] == [24]
+
+
+async def _reconfigure(hass, entry):
+    return await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+    )
+
+
+async def test_reconfigure_location_preserves_registry_and_legacy_options(hass, monkeypatch):
+    old, new = "sensor.first", "sensor.second"
+    for sensor, locality in ((old, "서울특별시 중구"), (new, "서울특별시 은평구")):
+        hass.states.async_set(sensor, "synthetic", {"Locality": locality})
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={CONF_TODAY: True}, options={CONF_LOCATION_ENTITY: old},
+        unique_id=f"location:{old}",
+    )
+    entry.add_to_hass(hass)
+
+    async def update(api, *_args):
+        _set_forecast_payload(api)
+
+    monkeypatch.setattr(NWeatherAPI, "update", update)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    def ids():
+        return {e.unique_id: e.entity_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)}
+
+    before = ids()
+    assert len(before) == 34
+    flow = await _reconfigure(hass, entry)
+    assert next(iter(flow["data_schema"].schema)).description["suggested_value"] == old
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {CONF_LOCATION_ENTITY: new})
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED and entry.unique_id == f"location:{new}"
+    assert entry.data[CONF_LOCATION_ENTITY] == new and CONF_TODAY not in entry.data
+    assert entry.options == {CONF_TODAY: True}
+    assert ids() == before
+
+
+async def test_reconfigure_fixed_invalid_and_duplicate(hass):
+    fixed = MockConfigEntry(domain=DOMAIN, data={CONF_AREA: "날씨"})
+    moving = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: "sensor.old"})
+    duplicate = MockConfigEntry(domain=DOMAIN, options={CONF_LOCATION_ENTITY: "sensor.used"})
+    for entry in (fixed, moving, duplicate):
+        entry.add_to_hass(hass)
+    assert (await _reconfigure(hass, fixed))["reason"] == "reconfigure_not_supported"
+    flow = await _reconfigure(hass, moving)
+    for sensor in ("sensor.missing", "sensor.invalid"):
+        if sensor == "sensor.invalid":
+            hass.states.async_set(sensor, "synthetic", {"Locality": "N/A"})
+        result = await hass.config_entries.flow.async_configure(flow["flow_id"], {CONF_LOCATION_ENTITY: sensor})
+        assert result["errors"] == {CONF_LOCATION_ENTITY: "invalid_location_entity"}
+        assert next(iter(result["data_schema"].schema)).description["suggested_value"] == sensor
+    hass.states.async_set("sensor.used", "synthetic", {"Locality": "서울특별시 중구"})
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {CONF_LOCATION_ENTITY: "sensor.used"})
+    assert result["reason"] == "already_configured"
+
+
+@pytest.mark.parametrize("mode", ["province", "403", "legacy"])
+async def test_reconfigure_cannot_reuse_previous_location(hass, hass_storage, monkeypatch, mode):
+    old, new = "sensor.first", "sensor.second"
+    hass.states.async_set(old, "synthetic", {"Locality": "서울특별시", "Sub Locality": "응암동"})
+    hass.states.async_set(new, "synthetic", {"Locality": "대전광역시" if mode == "province" else "서울특별시 중구"})
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: old}, unique_id=f"location:{old}")
+    entry.add_to_hass(hass)
+    key = f"{DOMAIN}.{entry.entry_id}"
+
+    async def update(api, *_args):
+        _set_forecast_payload(api)
+
+    with patch.object(NWeatherAPI, "update", update):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.entry_id in get_domain_data(hass).remembered_areas
+    if mode != "province":
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+        await hass.async_block_till_done()
+        assert hass_storage[key]["data"]["target"] == f"location:{old}"
+        if mode == "legacy":
+            del hass_storage[key]["data"]["target"]
+    session = Mock(get=AsyncMock(return_value=Mock(status=403, text=AsyncMock())))
+    monkeypatch.setattr(api_module, "async_get_clientsession", lambda _hass: session)
+    flow = await _reconfigure(hass, entry)
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {CONF_LOCATION_ENTITY: new})
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert key not in hass_storage
+    if mode == "province":
+        session.get.assert_not_awaited()
+        assert entry.entry_id not in get_domain_data(hass).remembered_areas
+    else:
+        session.get.assert_awaited_once()
+
+
+async def test_in_flight_refresh_after_shutdown_cannot_save(hass, hass_storage):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_LOCATION_ENTITY: "sensor.old"})
+    entry.add_to_hass(hass)
+    hass.states.async_set("sensor.old", "synthetic", {"Locality": "서울특별시 중구"})
+    api = NWeatherAPI(hass, entry, 1)
+    coordinator = coordinator_module.NWeatherDataUpdateCoordinator(hass, api, entry)
+    started, release = Event(), Event()
+
+    async def update(*_args):
+        started.set()
+        await release.wait()
+        _set_forecast_payload(api)
+
+    key = f"{DOMAIN}.{entry.entry_id}"
+    with patch.object(api, "update", update):
+        task = hass.async_create_task(coordinator._async_update_data())
+        await started.wait()
+        await coordinator.async_shutdown()
+        release.set()
+        await task
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    assert coordinator.last_good_refresh is None and key not in hass_storage

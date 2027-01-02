@@ -218,7 +218,7 @@ async def test_forecast_only_refresh_is_sent_to_both_subscriptions(hass, hass_ws
         else:
             assert "naver_hourly_times" not in first
 
-    coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
+    coordinator = entry.runtime_data.coordinator
     with patch.object(NWeatherAPI, "update", update):
         original = coordinator.data
         await coordinator.async_refresh()

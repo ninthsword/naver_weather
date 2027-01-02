@@ -10,6 +10,7 @@ from homeassistant.components.websocket_api.connection import ActiveConnection
 from homeassistant.components.websocket_api.decorators import websocket_command
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
@@ -17,6 +18,14 @@ from .api_nweather import NWeatherAPI as API
 from .const import CONF_AREA, DEFAULT_AREA, DOMAIN, PLATFORMS, SW_VERSION, WEATHER_INFO
 from .coordinator import NWeatherDataUpdateCoordinator
 from .query_area import AreaCatalog
+from .runtime import (
+    DATA_DOMAIN,
+    NWeatherConfigEntry,
+    NWeatherRuntimeData,
+    get_domain_data,
+)
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOGGER = logging.getLogger(__name__)
 _CARD_PATH = f"/{DOMAIN}/frontend"
@@ -68,7 +77,7 @@ def _card_entities(
 
 
 async def async_setup(hass: HomeAssistant, config: dict):
-    """Set up naver_weather from configuration.yaml."""
+    """Register the card and its WebSocket command."""
     websocket_api.async_register_command(hass, _card_entities)
     if "frontend" in hass.config.components and hass.http is not None:
         try:
@@ -147,44 +156,30 @@ def _sync_fixed_metadata(hass: HomeAssistant, entry: ConfigEntry, api: API, cata
             _update_device_metadata(registry, device.id, configuration_url, name)
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
+async def async_setup_entry(hass: HomeAssistant, entry: NWeatherConfigEntry) -> bool:
     """Set up naver_weather from a config entry."""
-    hass.data.setdefault(DOMAIN, {"api": {}, "coordinators": {}, "remembered_areas": {}})
-    api = API(hass, entry, len(hass.data[DOMAIN]["api"]) + 1)
+    get_domain_data(hass)
+    api = API(hass, entry, len(hass.config_entries.async_entries(DOMAIN)))
     catalog = await api.async_prepare_areas()
     if api.location_entity is None:
         _sync_fixed_metadata(hass, entry, api, catalog)
         if not catalog.available:
             api.on_catalog_recovered = lambda recovered: _sync_fixed_metadata(hass, entry, api, recovered)
-    hass.data[DOMAIN]["api"][entry.entry_id] = api
     coordinator = NWeatherDataUpdateCoordinator(hass, api, entry)
-    hass.data[DOMAIN]["coordinators"][entry.entry_id] = coordinator
 
     await coordinator.async_config_entry_first_refresh()
+    entry.runtime_data = NWeatherRuntimeData(api=api, coordinator=coordinator)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
-    """Unload a config entry and clean up only after platforms unload."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if not unload_ok:
-        return False
-
-    domain_data = hass.data.get(DOMAIN)
-    if isinstance(domain_data, dict):
-        for collection_name in ("api", "coordinators"):
-            collection = domain_data.get(collection_name)
-            if isinstance(collection, dict):
-                collection.pop(entry.entry_id, None)
-    return True
+async def async_unload_entry(hass: HomeAssistant, entry: NWeatherConfigEntry) -> bool:
+    """Unload the entry's platforms."""
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Forget the entry's remembered address; an unload or setup retry keeps it."""
-    domain_data = hass.data.get(DOMAIN)
-    if isinstance(domain_data, dict):
-        remembered = domain_data.get("remembered_areas")
-        if isinstance(remembered, dict):
-            remembered.pop(entry.entry_id, None)
+    if DATA_DOMAIN in hass.data:
+        get_domain_data(hass).remembered_areas.pop(entry.entry_id, None)
